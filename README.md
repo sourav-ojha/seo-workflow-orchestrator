@@ -1,6 +1,6 @@
 # SEO Workflow Orchestrator
 
-Local-first CLI for repeatable SEO discovery and audits. The current release implements site configuration and URL discovery; technical, performance, and Search Console adapters are planned in the roadmap.
+Local-first CLI for repeatable SEO discovery and audits. The current release implements site configuration, URL discovery, and SiteOne technical audits. Performance and Search Console adapters remain planned in the roadmap.
 
 ## Requirements
 
@@ -18,11 +18,18 @@ pnpm seo sites show sizetune
 pnpm seo tools list
 pnpm seo tools check
 pnpm seo discover sites/sizetune.yaml --url-list urls.txt
+pnpm seo audit sizetune --type technical --url-list urls.txt
+pnpm seo findings sizetune
+pnpm seo report sizetune --format markdown
 ```
 
 `seo init` writes a staging-site starter configuration. Review `sites/sizetune.yaml` before running discovery. Discovery is HTTPS-only, stays on the configured origin, does not follow redirects, and defaults to a 50 URL limit. It writes a run manifest and inventory under `.seo-data/<site-id>/runs/`.
 
 URL list files contain one absolute HTTPS URL per line. Blank lines and lines beginning with `#` are ignored. URLs from other origins are skipped.
+
+Technical audits require the separately installed SiteOne Crawler binary. Put `siteone-crawler` on `PATH` or set `SITEONE_CRAWLER_BIN` to its executable path. `seo audit <site-id> --type technical` uses the configured sitemap unless `--url-list` is supplied. The audit runs SiteOne in single-page mode with a resource cap derived from the configured page limit, and stores the manifest, normalized findings, raw JSON, stdout/stderr, and JSON/Markdown/CSV reports under `.seo-data/<site-id>/runs/<run-id>/`. The site-level finding index is `.seo-data/<site-id>/findings.json`.
+
+An audit is `partial` when SiteOne omits one or more requested seed pages; it exits nonzero and does not resolve findings missing from that run. Tool errors and malformed output are recorded as `failed`, distinct from a complete audit with zero findings. Normalization only maps supported SiteOne fields and finding codes; unsupported categories are omitted rather than inferred.
 
 ## Development
 

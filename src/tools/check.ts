@@ -4,6 +4,11 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 export interface ToolStatus { name: string; available: boolean; version?: string; error?: string }
 
+export function versionFromNonzeroOutput(output: string): string | undefined {
+  const clean = output.replace(/\u001b\[[0-9;]*m/g, '');
+  return clean.match(/version\s*:\s*([\w.+-]+)/i)?.[1];
+}
+
 export async function inspectTool(name: string): Promise<ToolStatus> {
   try {
     const lookup = process.platform === 'win32' ? 'where.exe' : 'which';
@@ -14,6 +19,9 @@ export async function inspectTool(name: string): Promise<ToolStatus> {
       const result = await execFileAsync(executable, ['--version'], { timeout: 3_000, windowsHide: true });
       return { name, available: true, version: (result.stdout || result.stderr).trim().split(/\r?\n/)[0] };
     } catch (error) {
+      const commandError = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string };
+      const version = versionFromNonzeroOutput(`${commandError.stdout ?? ''}\n${commandError.stderr ?? ''}`);
+      if (version) return { name, available: true, version };
       return { name, available: true, error: error instanceof Error ? error.message : String(error) };
     }
   } catch {

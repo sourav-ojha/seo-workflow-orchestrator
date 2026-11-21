@@ -27,13 +27,26 @@ export class LocalRunStore {
   }
 
   async writeInventory(run: ActiveRun, inventory: unknown): Promise<void> {
-    await this.writeAtomic(join(run.path, 'inventory.json'), inventory);
+    await this.writeArtifact(run, 'inventory.json', inventory);
+  }
+
+  async writeArtifact(run: ActiveRun, name: string, value: unknown): Promise<void> {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name)) throw new Error('Artifact name must be a simple file name');
+    const contents = typeof value === 'string' ? value : `${JSON.stringify(value, null, 2)}\n`;
+    await this.writeAtomic(join(run.path, name), contents);
+  }
+
+  async writeFindings(siteId: string, findings: unknown): Promise<void> {
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(siteId)) throw new Error('Invalid site ID');
+    const path = resolve(this.root, siteId, 'findings.json');
+    await this.writeAtomic(path, `${JSON.stringify(findings, null, 2)}\n`);
   }
 
   private async writeAtomic(path: string, value: unknown): Promise<void> {
     await mkdir(dirname(path), { recursive: true });
     const temporary = `${path}.${randomUUID()}.tmp`;
-    await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+    const contents = typeof value === 'string' ? value : `${JSON.stringify(value, null, 2)}\n`;
+    await writeFile(temporary, contents, { flag: 'wx', mode: 0o600 });
     await rename(temporary, path);
   }
 }

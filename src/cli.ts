@@ -9,6 +9,9 @@ import { parseUrlList } from './discovery/url-list.js';
 import { LocalRunStore } from './storage/local-run-store.js';
 import { applyUrlFilters } from './discovery/filters.js';
 import { inspectTools } from './tools/check.js';
+import { loadSiteConfig } from './config/sites.js';
+import { readFindings, runTechnicalAudit } from './technical/audit.js';
+import { renderCsvReport, renderJsonReport, renderMarkdownReport } from './technical/reports.js';
 
 const cli = new Command().name('seo').description('Local SEO workflow orchestrator').version('0.1.0');
 cli.command('init').description('Create a starter site configuration').action(async () => {
@@ -100,4 +103,36 @@ cli.command('discover <file>').description('Discover pages from configured sitem
     throw error;
   }
 });
+cli.command('audit <siteId>')
+  .description('Run a bounded technical SEO audit')
+  .requiredOption('--type <type>', 'audit domain (technical)')
+  .option('--url-list <path>', 'optional newline-delimited, same-origin URL list')
+  .action(async (siteId: string, options: { type: string; urlList?: string }) => {
+    if (options.type !== 'technical') { console.error(`Unsupported audit type: ${options.type}`); process.exitCode = 2; return; }
+    try {
+      const site = await loadSiteConfig(siteId);
+      const result = await runTechnicalAudit(site, options.urlList);
+      console.log(`Audit ${result.status}. Run: ${result.runId}. Findings: ${result.findings.length}`);
+      if (result.status !== 'complete' && result.error) { console.error(result.error); process.exitCode = 1; }
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+  });
+cli.command('findings <siteId>').description('List the latest technical findings').action(async (siteId: string) => {
+  try { console.log(JSON.stringify(await readFindings(await loadSiteConfig(siteId)), null, 2)); }
+  catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }
+});
+cli.command('report <siteId>').description('Render the latest technical findings report')
+  .option('--format <format>', 'json, markdown, or csv', 'markdown')
+  .action(async (siteId: string, options: { format: string }) => {
+    try {
+      const findings = await readFindings(await loadSiteConfig(siteId));
+      const format = options.format.toLowerCase();
+      if (format === 'json') console.log(renderJsonReport(findings));
+      else if (format === 'markdown' || format === 'md') console.log(renderMarkdownReport(findings));
+      else if (format === 'csv') process.stdout.write(renderCsvReport(findings));
+      else { console.error(`Unsupported report format: ${options.format}`); process.exitCode = 2; }
+    } catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }
+  });
 cli.parseAsync().catch((error: unknown) => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });

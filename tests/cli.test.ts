@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -39,5 +39,75 @@ describe('CLI site commands', () => {
     expect(list.stdout).toContain('sizetune\tSizeTune');
     expect(show.status).toBe(0);
     expect(show.stdout).toContain('"id": "sizetune"');
+  });
+
+  it('runs a bounded technical audit and exposes findings plus CSV report through the CLI', async () => {
+    const result = await runInTemp();
+    await mkdir(join(result.cwd, 'sites'));
+    const siteConfig = join(result.cwd, 'sites', 'example.yaml');
+    await writeFile(siteConfig, stringify({
+      version: 1,
+      site: { id: 'example', name: 'Example', domain: 'https://example.test/' },
+      discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 5 },
+      storage: { type: 'local', path: '.seo-data' },
+    }));
+    const urlList = join(result.cwd, 'urls.txt');
+    await writeFile(urlList, 'https://example.test/\nhttps://evil.test/\n');
+    const binary = join(result.cwd, 'fake-siteone');
+    await writeFile(binary, `#!/usr/bin/env node\nif (process.argv.includes('--version')) { console.log('SiteOne 9.1'); } else { const out = process.argv.find((arg) => arg.startsWith('--output-json-file=')).split('=')[1]; require('fs').writeFileSync(out, JSON.stringify({ crawler: { version: '9.1' }, results: [{ url: 'https://example.test/', status: '200' }], summary: { items: [{ aplCode: 'seo-canonical-mismatch', status: 'WARNING', text: 'canonical mismatch' }] }, tables: {} })); }\n`);
+    await chmod(binary, 0o700);
+    const env = { ...process.env, SITEONE_CRAWLER_BIN: binary };
+    const audit = spawnSync(process.execPath, [tsxPath, cliPath, 'audit', 'example', '--type', 'technical', '--url-list', urlList], { cwd: result.cwd, encoding: 'utf8', env });
+    expect(audit.status).toBe(0);
+    expect(audit.stdout).toContain('Audit complete');
+    const findings = spawnSync(process.execPath, [tsxPath, cliPath, 'findings', 'example'], { cwd: result.cwd, encoding: 'utf8' });
+    expect(findings.status).toBe(0);
+    expect(findings.stdout).toContain('seo.canonical_mismatch');
+    const csv = spawnSync(process.execPath, [tsxPath, cliPath, 'report', 'example', '--format', 'csv'], { cwd: result.cwd, encoding: 'utf8' });
+    expect(csv.status).toBe(0);
+    expect(csv.stdout).toContain('seo.canonical_mismatch');
+    const runIds = await readdir(join(result.cwd, '.seo-data', 'example', 'runs'));
+    const runPath = join(result.cwd, '.seo-data', 'example', 'runs', runIds[0]!);
+    const manifest = JSON.parse(await readFile(join(runPath, 'manifest.json'), 'utf8'));
+    expect(manifest).toMatchObject({ status: 'complete', steps: [{ name: 'discover', status: 'complete' }, { name: 'technical', status: 'complete' }] });
+    expect(await readFile(join(runPath, 'raw', 'siteone.json'), 'utf8')).toContain('canonical mismatch');
+    expect(await readFile(join(runPath, 'report.md'), 'utf8')).toContain(`runs/${runIds[0]}/raw/siteone.json`);
+
+    await writeFile(binary, `#!/usr/bin/env node\nif (process.argv.includes('--version')) { console.log('SiteOne 9.1'); } else { const out = process.argv.find((arg) => arg.startsWith('--output-json-file=')).split('=')[1]; require('fs').writeFileSync(out, JSON.stringify({ crawler: { version: '9.1' }, results: [], summary: { items: [] }, tables: {} })); }\n`);
+    const partial = spawnSync(process.execPath, [tsxPath, cliPath, 'audit', 'example', '--type', 'technical', '--url-list', urlList], { cwd: result.cwd, encoding: 'utf8', env });
+    expect(partial.status).toBe(1);
+    expect(partial.stdout).toContain('Audit partial');
+    const latestRunId = (await readdir(join(result.cwd, '.seo-data', 'example', 'runs'))).sort().at(-1)!;
+    const partialManifest = JSON.parse(await readFile(join(result.cwd, '.seo-data', 'example', 'runs', latestRunId, 'manifest.json'), 'utf8'));
+    expect(partialManifest.status).toBe('partial');
+    const afterPartial = JSON.parse((await spawnSync(process.execPath, [tsxPath, cliPath, 'findings', 'example'], { cwd: result.cwd, encoding: 'utf8' })).stdout);
+    expect(afterPartial[0].status).toBe('new');
+  });
+
+  it('distinguishes a completed zero-finding audit from a failed tool run', async () => {
+    const result = await runInTemp();
+    await mkdir(join(result.cwd, 'sites'));
+    const configPath = join(result.cwd, 'sites', 'empty.yaml');
+    await writeFile(configPath, stringify({ version: 1, site: { id: 'empty', name: 'Empty', domain: 'https://example.test/' }, discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 1 }, storage: { type: 'local', path: '.seo-data' } }));
+    const urlList = join(result.cwd, 'urls.txt');
+    await writeFile(urlList, 'https://example.test/\n');
+    const binary = join(result.cwd, 'fake-siteone');
+    await writeFile(binary, `#!/usr/bin/env node\nif (process.argv.includes('--version')) { console.log('SiteOne 9.1'); } else { const out = process.argv.find((arg) => arg.startsWith('--output-json-file=')).split('=')[1]; require('fs').writeFileSync(out, JSON.stringify({ crawler: { version: '9.1' }, results: [{ url: 'https://example.test/', status: '200' }], summary: { items: [] }, tables: {} })); }\n`);
+    await chmod(binary, 0o700);
+    const env = { ...process.env, SITEONE_CRAWLER_BIN: binary };
+    const empty = spawnSync(process.execPath, [tsxPath, cliPath, 'audit', 'empty', '--type', 'technical', '--url-list', urlList], { cwd: result.cwd, encoding: 'utf8', env });
+    expect(empty.status).toBe(0);
+    expect(empty.stdout).toContain('Findings: 0');
+    const emptyRun = (await readdir(join(result.cwd, '.seo-data', 'empty', 'runs')))[0]!;
+    expect(JSON.parse(await readFile(join(result.cwd, '.seo-data', 'empty', 'runs', emptyRun, 'manifest.json'), 'utf8')).status).toBe('complete');
+
+    const failedConfig = join(result.cwd, 'sites', 'failed.yaml');
+    await writeFile(failedConfig, stringify({ version: 1, site: { id: 'failed', name: 'Failed', domain: 'https://example.test/' }, discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 1 }, storage: { type: 'local', path: '.seo-data' } }));
+    await writeFile(binary, `#!/usr/bin/env node\nif (process.argv.includes('--version')) { console.log('SiteOne 9.1'); } else { console.log('crawler failed'); process.exit(7); }\n`);
+    const failed = spawnSync(process.execPath, [tsxPath, cliPath, 'audit', 'failed', '--type', 'technical', '--url-list', urlList], { cwd: result.cwd, encoding: 'utf8', env });
+    expect(failed.status).toBe(1);
+    const failedRun = (await readdir(join(result.cwd, '.seo-data', 'failed', 'runs')))[0]!;
+    const failedManifest = JSON.parse(await readFile(join(result.cwd, '.seo-data', 'failed', 'runs', failedRun, 'manifest.json'), 'utf8'));
+    expect(failedManifest).toMatchObject({ status: 'failed', steps: [{ name: 'discover', status: 'complete' }, { name: 'technical', status: 'failed' }] });
   });
 });

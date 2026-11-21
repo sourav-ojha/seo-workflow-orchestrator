@@ -1,0 +1,58 @@
+{
+  "crawler": {
+    "name": "SiteOne Crawler",
+    "version": "2.5.1.20260627",
+    "executedAt": "2026-11-21 18:42:43"
+  },
+  "results": [
+    {
+      "url": "https://example.test/",
+      "status": "200",
+      "elapsedTime": 0.201,
+      "size": 50207,
+      "type": 1,
+      "extras": []
+    }
+  ],
+  "summary": {
+    "items": [
+      {
+        "aplCode": "seo-canonical-mismatch",
+        "status": "WARNING",
+        "text": "1 page(s) with a canonical pointing to a different host"
+      },
+      {
+        "aplCode": "404",
+        "status": "OK",
+        "text": "404 OK - all pages exist"
+      }
+    ]
+  },
+  "tables": {
+    "404": { "rows": [] },
+    "redirects": { "rows": [] },
+    "seo": {
+      "rows": [
+        {
+          "urlPathAndQuery": "/",
+          "title": "Example title",
+          "description": "Example description",
+          "h1": "Example heading",
+          "indexing": "index, follow",
+          "robotsIndex": "1",
+          "deniedByRobotsTxt": "0"
+        }
+      ]
+    },
+    "seo-headings": {
+      "rows": [
+        {
+          "urlPathAndQuery": "/",
+          "headings": "<h1> Example heading <h2> Section",
+          "headingsCount": "2",
+          "headingsErrorsCount": "0"
+        }
+      ]
+    }
+  }
+}
