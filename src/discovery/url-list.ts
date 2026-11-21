@@ -4,6 +4,7 @@ export interface DiscoveredUrl {
 }
 
 export function parseUrlList(content: string, origin: string, maxPages: number): DiscoveredUrl[] {
+  if (maxPages <= 0) return [];
   const allowedOrigin = new URL(origin).origin;
   const unique = new Map<string, DiscoveredUrl>();
   for (const raw of content.split(/\r?\n/)) {

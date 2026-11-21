@@ -41,7 +41,16 @@ sites.command('list').description('List configured sites').action(async () => {
 });
 sites.command('show <id>').description('Show a configured site').action(async (id: string) => {
   const directory = resolve('sites');
-  const files = (await readdir(directory)).filter((file) => /\.ya?ml$/i.test(file));
+  let files: string[];
+  try { files = (await readdir(directory)).filter((file) => /\.ya?ml$/i.test(file)); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      console.error('No sites configured. Run `seo init` first.');
+      process.exitCode = 2;
+      return;
+    }
+    throw error;
+  }
   for (const file of files) {
     const site = siteConfigSchema.parse(parse(await readFile(resolve(directory, file), 'utf8')));
     if (site.site.id === id) { console.log(JSON.stringify(site, null, 2)); return; }
@@ -66,10 +75,12 @@ cli.command('discover <file>').description('Discover pages from configured sitem
   const steps: { name: string; status: 'complete' | 'failed'; itemCount?: number; error?: string }[] = [];
   const now = new Date().toISOString();
   try {
-    const sitemapUrls = site.discovery.sitemap.enabled ? await discoverFromSitemaps(site.discovery.sitemap.urls, site.site.domain, site.discovery.maxPages) : [];
+    const sitemapUrls = site.discovery.sitemap.enabled
+      ? await discoverFromSitemaps(site.discovery.sitemap.urls, site.site.domain, site.discovery.maxPages, site.discovery.include, site.discovery.exclude)
+      : [];
     const inventory = new Map(sitemapUrls.map((item) => [item.url, { ...item, firstDiscoveredAt: now, lastSeenAt: now, status: 'discovered' }]));
     if (options.urlList) {
-      const listItems = parseUrlList(await readFile(options.urlList, 'utf8'), site.site.domain, site.discovery.maxPages - inventory.size);
+      const listItems = parseUrlList(await readFile(options.urlList, 'utf8'), site.site.domain, site.discovery.maxPages);
       for (const item of listItems) {
         const existing = inventory.get(item.url);
         if (existing) existing.sources = [...new Set([...existing.sources, ...item.sources])];
