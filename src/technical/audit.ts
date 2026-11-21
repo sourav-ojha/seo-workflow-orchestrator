@@ -45,10 +45,17 @@ export async function runTechnicalAudit(site: SiteConfig, urlListPath?: string):
     const visited = new Set((toolResult.report.results as { url?: unknown }[]).map((item) => item?.url).filter((url): url is string => typeof url === 'string').map((url) => {
       try { return new URL(url).toString(); } catch { return ''; }
     }));
-    const completed = urls.every((url) => visited.has(url));
+    const auditedUrls = urls.filter((url) => visited.has(url));
+    const completed = auditedUrls.length === urls.length;
+    const completeSitemapScope = !urlListPath
+      && site.discovery.sitemap.enabled
+      && site.discovery.include.length === 0
+      && site.discovery.exclude.length === 0
+      && candidates.length < site.discovery.maxPages
+      && urls.length === candidates.length;
     const findingsPath = resolve(site.storage.path, site.site.id, 'findings.json');
     const previous = await readPriorFindings(findingsPath);
-    const findings = reconcileFindings(previous, normalized.findings, completed);
+    const findings = reconcileFindings(previous, normalized.findings, { auditedUrls, completeSite: completed && completeSitemapScope });
     await store.writeArtifact(run, 'technical-findings.json', { schemaVersion: normalized.schemaVersion, toolVersion: toolResult.version, findings });
     await store.writeArtifact(run, 'report.json', renderJsonReport(findings));
     await store.writeArtifact(run, 'report.md', renderMarkdownReport(findings));

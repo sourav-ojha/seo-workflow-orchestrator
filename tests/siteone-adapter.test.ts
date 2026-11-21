@@ -22,15 +22,26 @@ describe('SiteOne adapter', () => {
       if (process.argv.includes('--version')) { console.log('SiteOne 9.1'); process.exit(0); }
       const output = process.argv.find((arg) => arg.startsWith('--output-json-file=')).split('=')[1];
       const list = process.argv.find((arg) => arg.startsWith('--url-list=')).split('=')[1];
+      require('fs').writeFileSync(process.env.FAKE_SITEONE_ARGS_FILE, process.argv.join(' '));
       const urls = require('fs').readFileSync(list, 'utf8').trim().split('\\n');
       require('fs').writeFileSync(output, JSON.stringify({ crawler: { version: '9.1' }, results: urls.map((url) => ({ url, status: '200' })), summary: { items: [] }, tables: {} }));
       console.log('done');
     `);
-    const result = await runSiteOne({ binary: bin, origin: 'https://example.test/', urls: ['https://example.test/', 'https://example.test/second'], outputDir: join(root, 'run'), maxVisitedUrls: 3, timeoutMs: 2_000 });
+    const previousArgsFile = process.env.FAKE_SITEONE_ARGS_FILE;
+    process.env.FAKE_SITEONE_ARGS_FILE = join(root, 'args.txt');
+    let result: Awaited<ReturnType<typeof runSiteOne>>;
+    try {
+      result = await runSiteOne({ binary: bin, origin: 'https://example.test/', urls: ['https://example.test/', 'https://example.test/second'], outputDir: join(root, 'run'), maxVisitedUrls: 3, timeoutMs: 2_000, requestTimeoutSeconds: 7 });
+    } finally {
+      if (previousArgsFile === undefined) delete process.env.FAKE_SITEONE_ARGS_FILE;
+      else process.env.FAKE_SITEONE_ARGS_FILE = previousArgsFile;
+    }
     expect(result.version).toContain('9.1');
     expect(result.report.results).toHaveLength(2);
     expect(await readFile(join(root, 'run', 'siteone.stdout.log'), 'utf8')).toContain('done');
     expect(await readFile(join(root, 'run', 'raw', 'siteone.json'), 'utf8')).toContain('https://example.test/');
+    expect(await readFile(join(root, 'args.txt'), 'utf8')).toContain('--timeout=7');
+    expect(await readFile(join(root, 'args.txt'), 'utf8')).toContain('--max-visited-urls=3');
     expect((await readdir(join(root, 'run'))).some((name) => name.startsWith('.siteone-urls-'))).toBe(false);
   });
 

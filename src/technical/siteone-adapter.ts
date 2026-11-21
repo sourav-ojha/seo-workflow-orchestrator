@@ -14,6 +14,7 @@ export interface SiteOneRunOptions {
   outputDir: string;
   maxVisitedUrls?: number;
   timeoutMs?: number;
+  requestTimeoutSeconds?: number;
 }
 export interface SiteOneRunResult { version: string; report: SiteOneReport; rawReportPath: string }
 
@@ -87,7 +88,9 @@ export async function runSiteOne(options: SiteOneRunOptions): Promise<SiteOneRun
   const binary = options.binary ?? process.env.SITEONE_CRAWLER_BIN ?? 'siteone-crawler';
   const timeoutMs = options.timeoutMs ?? 120_000;
   const maxVisitedUrls = options.maxVisitedUrls ?? 100;
+  const requestTimeoutSeconds = options.requestTimeoutSeconds ?? 10;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 600_000) throw new Error('SiteOne timeoutMs must be between 100 and 600000');
+  if (!Number.isInteger(requestTimeoutSeconds) || requestTimeoutSeconds < 1 || requestTimeoutSeconds > 60) throw new Error('SiteOne requestTimeoutSeconds must be between 1 and 60');
   const urls = validateTargets(options.origin, options.urls, maxVisitedUrls);
   const outputDir = options.outputDir;
   const rawDir = join(outputDir, 'raw');
@@ -112,7 +115,7 @@ export async function runSiteOne(options: SiteOneRunOptions): Promise<SiteOneRun
     `--url-list=${urlListPath}`,
     '--single-page',
     `--max-visited-urls=${maxVisitedUrls}`,
-    `--timeout=${Math.max(1, Math.floor(timeoutMs / 1000))}`,
+    `--timeout=${requestTimeoutSeconds}`,
     '--output=json',
     `--output-json-file=${rawReportPath}`,
   ];

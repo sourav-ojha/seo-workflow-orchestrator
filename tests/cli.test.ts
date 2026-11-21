@@ -53,6 +53,37 @@ describe('CLI site commands', () => {
     }));
     const urlList = join(result.cwd, 'urls.txt');
     await writeFile(urlList, 'https://example.test/\nhttps://evil.test/\n');
+    await mkdir(join(result.cwd, '.seo-data', 'example'), { recursive: true });
+    await writeFile(join(result.cwd, '.seo-data', 'example', 'findings.json'), JSON.stringify([{
+      schemaVersion: 1,
+      id: 'preexisting-other-page',
+      identity: { siteId: 'https://example.test', ruleId: 'seo.title_missing', target: 'https://example.test/other' },
+      siteId: 'https://example.test',
+      ruleId: 'seo.title_missing',
+      title: 'Missing page title',
+      severity: 'warning',
+      status: 'open',
+      source: { tool: 'siteone-crawler', findingId: 'seo-title-missing' },
+      url: 'https://example.test/other',
+      evidence: { field: 'title', value: '' },
+      rawEvidenceRef: 'runs/old/raw/siteone.json',
+      firstSeenAt: '2026-01-01T00:00:00.000Z',
+      lastSeenAt: '2026-01-01T00:00:00.000Z',
+    }, {
+      schemaVersion: 1,
+      id: 'preexisting-sitewide',
+      identity: { siteId: 'https://example.test', ruleId: 'security.tls_unsafe_protocol', target: 'https://example.test' },
+      siteId: 'https://example.test',
+      ruleId: 'security.tls_unsafe_protocol',
+      title: 'Unsafe TLS protocol is enabled',
+      severity: 'critical',
+      status: 'open',
+      source: { tool: 'siteone-crawler', findingId: 'ssl-protocol-unsafe' },
+      evidence: { text: 'TLSv1.0' },
+      rawEvidenceRef: 'runs/old/raw/siteone.json',
+      firstSeenAt: '2026-01-01T00:00:00.000Z',
+      lastSeenAt: '2026-01-01T00:00:00.000Z',
+    }]));
     const binary = join(result.cwd, 'fake-siteone');
     await writeFile(binary, `#!/usr/bin/env node\nif (process.argv.includes('--version')) { console.log('SiteOne 9.1'); } else { const out = process.argv.find((arg) => arg.startsWith('--output-json-file=')).split('=')[1]; require('fs').writeFileSync(out, JSON.stringify({ crawler: { version: '9.1' }, results: [{ url: 'https://example.test/', status: '200' }], summary: { items: [{ aplCode: 'seo-canonical-mismatch', status: 'WARNING', text: 'canonical mismatch' }] }, tables: {} })); }\n`);
     await chmod(binary, 0o700);
@@ -63,6 +94,9 @@ describe('CLI site commands', () => {
     const findings = spawnSync(process.execPath, [tsxPath, cliPath, 'findings', 'example'], { cwd: result.cwd, encoding: 'utf8' });
     expect(findings.status).toBe(0);
     expect(findings.stdout).toContain('seo.canonical_mismatch');
+    const findingsIndex = JSON.parse(findings.stdout);
+    expect(findingsIndex.find((item: { id: string }) => item.id === 'preexisting-other-page').status).toBe('open');
+    expect(findingsIndex.find((item: { id: string }) => item.id === 'preexisting-sitewide').status).toBe('open');
     const csv = spawnSync(process.execPath, [tsxPath, cliPath, 'report', 'example', '--format', 'csv'], { cwd: result.cwd, encoding: 'utf8' });
     expect(csv.status).toBe(0);
     expect(csv.stdout).toContain('seo.canonical_mismatch');
@@ -82,6 +116,8 @@ describe('CLI site commands', () => {
     expect(partialManifest.status).toBe('partial');
     const afterPartial = JSON.parse((await spawnSync(process.execPath, [tsxPath, cliPath, 'findings', 'example'], { cwd: result.cwd, encoding: 'utf8' })).stdout);
     expect(afterPartial[0].status).toBe('new');
+    expect(afterPartial.find((item: { id: string }) => item.id === 'preexisting-other-page').status).toBe('open');
+    expect(afterPartial.find((item: { id: string }) => item.id === 'preexisting-sitewide').status).toBe('open');
   });
 
   it('distinguishes a completed zero-finding audit from a failed tool run', async () => {
