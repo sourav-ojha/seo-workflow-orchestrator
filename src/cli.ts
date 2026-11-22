@@ -13,6 +13,10 @@ import { loadSiteConfig } from './config/sites.js';
 import { readFindings, runTechnicalAudit } from './technical/audit.js';
 import { renderCsvReport, renderJsonReport, renderMarkdownReport } from './technical/reports.js';
 import { compareLatestPerformance, runPerformanceAuditForSite } from './technical/performance-audit.js';
+import { FileOAuthCredentialStore } from './search/credentials/file-store.js';
+import { createOAuthAuthorizationUrl, handleOAuthCallbackServer, getRevocationInstructions, exchangeAuthCode } from './search/credentials/oauth-flow.js';
+import { validatePropertyFormat, verifyPropertyAccess } from './search/credentials/property-validator.js';
+import { redactTokens } from './search/credentials/redact.js';
 
 const cli = new Command().name('seo').description('Local SEO workflow orchestrator').version('0.1.0');
 cli.command('init').description('Create a starter site configuration').action(async () => {
@@ -66,12 +70,81 @@ const tools = cli.command('tools');
 tools.command('list').description('List supported integrations').action(() => {
   console.log('siteone-crawler\tTechnical SEO crawler');
   console.log('unlighthouse\tBulk Lighthouse performance runner');
+  console.log('search-console\tGoogle Search Console API');
 });
 tools.command('check').description('Check integration availability and versions').action(async () => {
   const statuses = await inspectTools();
   for (const item of statuses) console.log(`${item.name}\t${item.available ? item.version ?? 'available; version unknown' : item.error}`);
   if (statuses.some((item) => !item.available)) process.exitCode = 1;
 });
+
+const auth = cli.command('auth').description('Manage search and integration credentials');
+auth
+  .command('gsc <siteId>')
+  .description('Authenticate or manage Google Search Console OAuth credentials')
+  .option('--client-id <id>', 'Google OAuth Client ID (or GOOGLE_CLIENT_ID env)')
+  .option('--client-secret <secret>', 'Google OAuth Client Secret (or GOOGLE_CLIENT_SECRET env)')
+  .option('--port <port>', 'Local callback port', '8989')
+  .option('--revoke', 'Revoke and delete stored local credentials')
+  .option('--status', 'Check stored credential status')
+  .action(async (siteId: string, options: { clientId?: string; clientSecret?: string; port?: string; revoke?: boolean; status?: boolean }) => {
+    try {
+      const site = await loadSiteConfig(siteId);
+      const store = new FileOAuthCredentialStore(site.storage.path);
+
+      if (options.revoke) {
+        await store.deleteCredentials(site.site.id);
+        console.log(`Deleted local Google Search Console credentials for site '${site.site.id}'.`);
+        console.log('\nRevocation instructions:');
+        console.log(getRevocationInstructions());
+        return;
+      }
+
+      if (options.status) {
+        const tokens = await store.loadCredentials(site.site.id);
+        if (!tokens) {
+          console.log(`No credentials found for site '${site.site.id}'.`);
+          process.exitCode = 1;
+          return;
+        }
+        const expired = tokens.expiresAt ? Date.now() >= tokens.expiresAt : false;
+        console.log(`Credentials present for '${site.site.id}'. Status: ${expired ? 'expired (refresh required)' : 'active'}.`);
+        console.log(`Scope: ${tokens.scope ?? 'unknown'}`);
+        return;
+      }
+
+      const clientId = options.clientId || process.env.GOOGLE_CLIENT_ID;
+      const clientSecret = options.clientSecret || process.env.GOOGLE_CLIENT_SECRET;
+
+      if (!clientId || !clientSecret) {
+        console.error('Missing Google OAuth client credentials. Pass --client-id and --client-secret or set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET environment variables.');
+        process.exitCode = 2;
+        return;
+      }
+
+      const port = Number.parseInt(options.port ?? '8989', 10);
+      const redirectUri = `http://127.0.0.1:${port}/oauth/callback`;
+      const { url, state } = createOAuthAuthorizationUrl({ clientId, redirectUri });
+
+      console.log('To complete Google Search Console authorization, open the following URL in your browser:');
+      console.log(`\n  ${url}\n`);
+      console.log(`Waiting for authorization callback on ${redirectUri}...`);
+
+      const serverHandle = handleOAuthCallbackServer({
+        expectedState: state,
+        port,
+        exchangeCode: (code) => exchangeAuthCode(code, clientId, clientSecret, redirectUri),
+      });
+
+      const tokens = await serverHandle.result;
+      await store.saveCredentials(site.site.id, tokens);
+      console.log(`Successfully stored Google Search Console credentials for '${site.site.id}'.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(redactTokens(`Authentication failed: ${message}`));
+      process.exitCode = 1;
+    }
+  });
 cli.command('discover <file>').description('Discover pages from configured sitemaps and an optional URL list').option('--url-list <path>', 'newline-delimited URL list').action(async (file: string, options: { urlList?: string }) => {
   const site = siteConfigSchema.parse(parse(await readFile(file, 'utf8')));
   const store = new LocalRunStore(site.storage.path);

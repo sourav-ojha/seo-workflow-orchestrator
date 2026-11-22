@@ -11,6 +11,25 @@ export const siteConfigSchema = z.object({
     exclude: z.array(z.string()).default([]),
     maxPages: z.number().int().min(1).max(1000).default(50),
   }).default(() => ({ sitemap: { enabled: true, urls: [] }, include: [], exclude: [], maxPages: 50 })),
+  integrations: z.object({
+    unlighthouse: z.object({
+      enabled: z.boolean().default(true),
+      strategy: z.array(z.enum(['mobile', 'desktop'])).default(['mobile', 'desktop']),
+    }).optional(),
+    siteone: z.object({
+      enabled: z.boolean().default(true),
+    }).optional(),
+    searchConsole: z.object({
+      enabled: z.boolean().default(false),
+      property: z.string().min(1).optional(),
+      dataState: z.enum(['final', 'all']).default('final'),
+    }).optional(),
+  }).default({}).optional(),
+  audits: z.object({
+    technical: z.boolean().default(true),
+    performance: z.boolean().default(true),
+    searchPerformance: z.boolean().default(true),
+  }).default({ technical: true, performance: true, searchPerformance: true }).optional(),
   storage: z.object({ type: z.literal('local'), path: z.string() }).default({ type: 'local', path: '.seo-data' }),
 });
 
