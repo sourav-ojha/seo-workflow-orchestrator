@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { stringify, parse } from 'yaml';
 import { siteConfigSchema, type SiteConfig } from './config/schema.js';
 import { discoverFromSitemaps } from './discovery/sitemap.js';
@@ -14,6 +14,8 @@ import { readFindings, runTechnicalAudit } from './technical/audit.js';
 import { renderCsvReport, renderJsonReport, renderMarkdownReport } from './technical/reports.js';
 import { compareLatestPerformance, runPerformanceAuditForSite } from './technical/performance-audit.js';
 import { runAuditWorkflow } from './workflow/runner.js';
+import { renderOpportunitiesCsvReport } from './reporting/consolidated-reports.js';
+import type { Opportunity } from './search/opportunities/types.js';
 import { FileOAuthCredentialStore } from './search/credentials/file-store.js';
 import { createOAuthAuthorizationUrl, handleOAuthCallbackServer, getRevocationInstructions, exchangeAuthCode } from './search/credentials/oauth-flow.js';
 import { validatePropertyFormat, verifyPropertyAccess } from './search/credentials/property-validator.js';
@@ -240,6 +242,51 @@ cli.command('audit <siteId>')
       process.exitCode = 1;
     }
   });
+export async function readLatestOpportunities(site: SiteConfig): Promise<Opportunity[]> {
+  const root = resolve(site.storage.path, site.site.id, 'runs');
+  const dirs = (await readdir(root, { withFileTypes: true }).catch(() => [])).filter((d) => d.isDirectory()).map((d) => d.name).sort().reverse();
+  for (const dir of dirs) {
+    try {
+      const content = await readFile(join(root, dir, 'opportunities.json'), 'utf8');
+      const parsed = JSON.parse(content);
+      if (Array.isArray(parsed)) return parsed as Opportunity[];
+    } catch {}
+  }
+  return [];
+}
+
+cli.command('opportunities <siteId>')
+  .description('Display detected SEO search opportunities')
+  .option('--format <format>', 'text, json, or csv', 'text')
+  .action(async (siteId: string, options: { format: string }) => {
+    try {
+      const site = await loadSiteConfig(siteId);
+      const opps = await readLatestOpportunities(site);
+      if (!opps.length) {
+        console.log(`No search opportunities found for site ${siteId}.`);
+        return;
+      }
+      const fmt = options.format.toLowerCase();
+      if (fmt === 'json') {
+        console.log(JSON.stringify(opps, null, 2));
+      } else if (fmt === 'csv') {
+        process.stdout.write(renderOpportunitiesCsvReport(opps));
+      } else {
+        console.log(`Search Opportunities for ${site.site.name} (${opps.length} found):\n`);
+        for (const opp of opps) {
+          const target = opp.target.query ? `Query: '${opp.target.query}'` : opp.target.page ? `Page: ${opp.target.page}` : opp.target.pages ? `Pages: ${opp.target.pages.join(', ')}` : 'Site';
+          console.log(`[${opp.confidence.toUpperCase()}] ${opp.title} (${opp.id})`);
+          console.log(`  Target: ${target}`);
+          console.log(`  Explanation: ${opp.explanation}`);
+          console.log(`  Action: ${opp.suggestedAction}\n`);
+        }
+      }
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+  });
+
 cli.command('compare <siteId>').description('Compare the two latest complete performance runs').action(async (siteId: string) => {
   try { console.log(JSON.stringify(await compareLatestPerformance(await loadSiteConfig(siteId)), null, 2)); }
   catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }

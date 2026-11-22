@@ -55,7 +55,15 @@ describe('Audit Workflow Orchestration', () => {
     });
     const mockSearch = vi.fn().mockResolvedValue({
       status: 'complete',
-      snapshot: { schemaVersion: 1, siteId: 'sizetune', byQuery: [], byPage: [], totals: { clicks: 10, impressions: 100, ctr: 0.1, averagePosition: 5.0 } },
+      snapshot: {
+        schemaVersion: 1,
+        siteId: 'sizetune',
+        property: 'sc-domain:sizetune.com',
+        dateRange: { startDate: '2026-10-25', endDate: '2026-11-21' },
+        byQuery: [],
+        byPage: [],
+        totals: { clicks: 10, impressions: 100, ctr: 0.1, averagePosition: 5.0 },
+      },
       opportunities: [{ id: 'opp-1', ruleId: 'striking-distance', title: 'Striking distance', target: { query: 'kw' } }],
     });
 

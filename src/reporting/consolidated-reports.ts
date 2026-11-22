@@ -1,0 +1,251 @@
+import type { TechnicalFinding } from '../technical/siteone-normalizer.js';
+import type { LabMetricRecord } from '../technical/performance-normalizer.js';
+import type { SearchMetricsSnapshot } from '../search/normalizer/types.js';
+import type { Opportunity } from '../search/opportunities/types.js';
+
+export interface ConsolidatedReportData {
+  site: { id: string; name: string; domain: string };
+  runId: string;
+  status: 'complete' | 'partial' | 'failed';
+  timestamp: string;
+  discoveredCount: number;
+  auditedCount: number;
+  incompleteDomains: string[];
+  errors: Record<string, string>;
+  technicalFindings: TechnicalFinding[];
+  performanceMetrics: LabMetricRecord[];
+  searchSnapshot?: SearchMetricsSnapshot;
+  opportunities: Opportunity[];
+}
+
+function csvEscape(val: unknown): string {
+  const str = typeof val === 'string' ? val : JSON.stringify(val ?? '');
+  return `"${str.replaceAll('"', '""')}"`;
+}
+
+export function renderOpportunitiesCsvReport(opportunities: Opportunity[]): string {
+  const header = ['id', 'ruleId', 'category', 'title', 'target', 'confidence', 'isCandidate', 'explanation', 'suggestedAction'];
+  const rows = opportunities.map((opp) => {
+    const targetStr = opp.target.query
+      ? `query:${opp.target.query}`
+      : opp.target.page
+        ? `page:${opp.target.page}`
+        : opp.target.pages
+          ? `pages:${opp.target.pages.join(';')}`
+          : '';
+    return [
+      opp.id,
+      opp.ruleId,
+      opp.category,
+      opp.title,
+      targetStr,
+      opp.confidence,
+      String(opp.isCandidate),
+      opp.explanation,
+      opp.suggestedAction,
+    ].map(csvEscape).join(',');
+  });
+
+  return `${header.join(',')}\n${rows.join('\n')}${rows.length ? '\n' : ''}`;
+}
+
+export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): string {
+  const lines: string[] = [
+    `# SEO Audit Consolidated Report: ${data.site.name} (${data.site.id})`,
+    '',
+    `**Domain:** ${data.site.domain}  `,
+    `**Run ID:** \`${data.runId}\`  `,
+    `**Audit Status:** **${data.status.toUpperCase()}**  `,
+    `**Generated:** ${data.timestamp}  `,
+    '',
+  ];
+
+  if (data.incompleteDomains.length) {
+    lines.push('## Incomplete Domains and Warnings');
+    for (const domain of data.incompleteDomains) {
+      lines.push(`- **Incomplete domain: ${domain}**: ${data.errors[domain] ?? 'Incomplete or unverified results'}`);
+    }
+    lines.push('');
+  }
+
+  // Executive Summary
+  lines.push(
+    '## Executive Summary',
+    `- Total URLs Discovered: ${data.discoveredCount}`,
+    `- Total URLs Audited: ${data.auditedCount}`,
+    `- Audit Status: **${data.status.toUpperCase()}**`,
+    `- Technical Issues: ${data.technicalFindings.length} (${data.technicalFindings.filter((f) => f.severity === 'critical').length} critical, ${data.technicalFindings.filter((f) => f.severity === 'warning').length} warning, ${data.technicalFindings.filter((f) => f.severity === 'info').length} info)`,
+    `- Lab Performance Routes Audited: ${data.performanceMetrics.length}`,
+    `- Search Performance: ${data.searchSnapshot ? `${data.searchSnapshot.totals.clicks} clicks, ${data.searchSnapshot.totals.impressions} impressions, ${(data.searchSnapshot.totals.ctr * 100).toFixed(2)}% CTR` : 'Not configured or skipped'}`,
+    `- Actionable Opportunities Identified: ${data.opportunities.length}`,
+    ''
+  );
+
+  // Technical SEO Findings
+  lines.push('## Technical SEO Findings');
+  if (!data.technicalFindings.length) {
+    lines.push('No technical findings detected.');
+  } else {
+    lines.push('| Severity | Status | Rule | URL | Evidence |');
+    lines.push('|---|---|---|---|---|');
+    for (const f of data.technicalFindings) {
+      const evidenceStr = JSON.stringify(f.evidence).replaceAll('|', '\\|');
+      lines.push(`| ${f.severity} | ${f.status} | ${f.title} (${f.ruleId}) | ${f.url ?? 'Site-wide'} | ${evidenceStr} [${f.rawEvidenceRef}] |`);
+    }
+  }
+  lines.push('');
+
+  // Performance (Lab)
+  lines.push('## Lab Performance Audit (Unlighthouse)');
+  lines.push('> [!NOTE]');
+  lines.push('> Lab data notice: These metrics are synthetic lab simulations executed in headless Chrome and should not be treated as real-user field data.');
+  lines.push('');
+  if (!data.performanceMetrics.length) {
+    lines.push('No performance metrics available.');
+  } else {
+    lines.push('| URL | Strategy | Performance | Accessibility | Best Practices | SEO | LCP | CLS | TBT |');
+    lines.push('|---|---|---|---|---|---|---|---|---|');
+    for (const m of data.performanceMetrics) {
+      lines.push(
+        `| ${m.url} | ${m.strategy} | ${m.scores.performance ?? '-'} | ${m.scores.accessibility ?? '-'} | ${m.scores.bestPractices ?? '-'} | ${m.scores.seo ?? '-'} | ${m.metrics.lcpMs ? `${(m.metrics.lcpMs / 1000).toFixed(2)}s` : '-'} | ${m.metrics.cls?.toFixed(3) ?? '-'} | ${m.metrics.tbtMs ? `${m.metrics.tbtMs}ms` : '-'} |`
+      );
+    }
+  }
+  lines.push('');
+
+  // Search Performance
+  lines.push('## Search Performance (Google Search Console)');
+  if (!data.searchSnapshot) {
+    lines.push('Google Search Console data was not collected for this audit.');
+  } else {
+    lines.push(`- Property: \`${data.searchSnapshot.property ?? 'unknown'}\``);
+    if (data.searchSnapshot.dateRange) {
+      lines.push(`- Date Range: ${data.searchSnapshot.dateRange.startDate} to ${data.searchSnapshot.dateRange.endDate}`);
+    }
+    if (data.searchSnapshot.totals) {
+      lines.push(`- Total Organic Clicks: ${data.searchSnapshot.totals.clicks}`);
+      lines.push(`- Total Organic Impressions: ${data.searchSnapshot.totals.impressions}`);
+      lines.push(`- Average CTR: ${(data.searchSnapshot.totals.ctr * 100).toFixed(2)}%`);
+      lines.push(`- Average Position: ${data.searchSnapshot.totals.averagePosition.toFixed(1)}`);
+    }
+    if (data.searchSnapshot.coverageLimitation) {
+      lines.push(`- Coverage Notice: ${data.searchSnapshot.coverageLimitation}`);
+    }
+    lines.push('');
+
+    if (data.searchSnapshot.byQuery?.length) {
+      lines.push('### Top Queries');
+      lines.push('| Query | Clicks | Impressions | CTR | Position |');
+      lines.push('|---|---|---|---|---|');
+      const topQueries = [...data.searchSnapshot.byQuery]
+        .filter((q) => q.measured)
+        .sort((a, b) => (b.clicks ?? 0) - (a.clicks ?? 0))
+        .slice(0, 10);
+      for (const q of topQueries) {
+        lines.push(`| ${q.query} | ${q.clicks ?? 0} | ${q.impressions ?? 0} | ${((q.ctr ?? 0) * 100).toFixed(2)}% | ${q.position?.toFixed(1) ?? '-'} |`);
+      }
+      lines.push('');
+    }
+  }
+
+  // Consolidated Action Plan
+  lines.push('## Consolidated Action Plan');
+  const actionItems: Array<{
+    priority: 'high' | 'medium' | 'low';
+    category: string;
+    item: string;
+    impact: string;
+    effort: string;
+    target: string;
+    recommendedAction: string;
+  }> = [];
+
+  // Add critical/warning technical findings
+  for (const f of data.technicalFindings) {
+    if (f.status === 'resolved') continue;
+    actionItems.push({
+      priority: f.severity === 'critical' ? 'high' : 'medium',
+      category: 'Technical',
+      item: f.title,
+      impact: f.severity === 'critical' ? 'High' : 'Medium',
+      effort: 'Low',
+      target: f.url ?? 'Site-wide',
+      recommendedAction: `Resolve technical issue (${f.ruleId}): inspect raw evidence ${f.rawEvidenceRef}.`,
+    });
+  }
+
+  // Add search opportunities
+  for (const opp of data.opportunities) {
+    const target = opp.target.query
+      ? `Query: '${opp.target.query}'`
+      : opp.target.page
+        ? `Page: ${opp.target.page}`
+        : opp.target.pages
+          ? `Pages: ${opp.target.pages.join(', ')}`
+          : 'Site';
+    actionItems.push({
+      priority: opp.confidence === 'high' ? 'high' : 'medium',
+      category: 'Search',
+      item: opp.title,
+      impact: opp.confidence === 'high' ? 'High' : 'Medium',
+      effort: 'Medium',
+      target,
+      recommendedAction: opp.suggestedAction,
+    });
+  }
+
+  if (!actionItems.length) {
+    lines.push('No action items generated.');
+  } else {
+    lines.push('| Priority | Category | Item | Impact | Effort | Target | Recommended Action |');
+    lines.push('|---|---|---|---|---|---|---|');
+    for (const act of actionItems) {
+      lines.push(`| ${act.priority.toUpperCase()} | ${act.category} | ${act.item} | ${act.impact} | ${act.effort} | ${act.target} | ${act.recommendedAction} |`);
+    }
+  }
+  lines.push('');
+
+  return lines.join('\n');
+}
+
+export function renderConsolidatedJsonReport(data: ConsolidatedReportData): string {
+  const actionPlan = [
+    ...data.technicalFindings.filter((f) => f.status !== 'resolved').map((f) => ({
+      priority: f.severity === 'critical' ? 'high' : 'medium',
+      category: 'technical',
+      title: f.title,
+      target: f.url ?? 'site-wide',
+      recommendedAction: `Resolve ${f.ruleId}`,
+    })),
+    ...data.opportunities.map((o) => ({
+      priority: o.confidence === 'high' ? 'high' : 'medium',
+      category: 'search',
+      title: o.title,
+      target: o.target.query ?? o.target.page ?? (o.target.pages?.join(', ') || 'site'),
+      recommendedAction: o.suggestedAction,
+    })),
+  ];
+
+  const payload = {
+    schemaVersion: 1,
+    site: data.site,
+    runId: data.runId,
+    status: data.status,
+    timestamp: data.timestamp,
+    summary: {
+      discoveredCount: data.discoveredCount,
+      auditedCount: data.auditedCount,
+      technicalFindingsCount: data.technicalFindings.length,
+      performanceMetricsCount: data.performanceMetrics.length,
+      opportunitiesCount: data.opportunities.length,
+      incompleteDomains: data.incompleteDomains,
+    },
+    technical: data.technicalFindings,
+    performance: data.performanceMetrics,
+    search: data.searchSnapshot,
+    opportunities: data.opportunities,
+    actionPlan,
+  };
+
+  return JSON.stringify(payload, null, 2) + '\n';
+}

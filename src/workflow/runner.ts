@@ -18,6 +18,12 @@ import type { SearchMetricsSnapshot } from '../search/normalizer/types.js';
 import { detectOpportunities } from '../search/opportunities/rules.js';
 import type { Opportunity } from '../search/opportunities/types.js';
 import { redactTokens } from '../search/credentials/redact.js';
+import {
+  renderConsolidatedMarkdownReport,
+  renderConsolidatedJsonReport,
+  renderOpportunitiesCsvReport,
+} from '../reporting/consolidated-reports.js';
+import { renderCsvReport } from '../technical/reports.js';
 
 export interface WorkflowCustomRunners {
   discoveryFn?: (site: SiteConfig, urlListPath?: string) => Promise<string[]>;
@@ -282,42 +288,28 @@ export async function runAuditWorkflow(
   steps.push({ name: 'snapshot', status: 'complete' });
 
   // Step 7: Report
-  const reportLines: string[] = [
-    `# SEO Audit Executive Report: ${site.site.name} (${site.site.id})`,
-    '',
-    `**Run ID:** \`${run.manifest.runId}\`  `,
-    `**Status:** ${incompleteDomains.length ? '**PARTIAL**' : '**COMPLETE**'}  `,
-    `**URLs Audited:** ${urls.length}  `,
-    '',
-  ];
-
-  if (incompleteDomains.length) {
-    reportLines.push('## Incomplete Domains and Warnings');
-    for (const domain of incompleteDomains) {
-      reportLines.push(`- **Incomplete domain: ${domain}**: ${errors[domain] ?? 'Incomplete or unverified results'}`);
-    }
-    reportLines.push('');
-  }
-
-  reportLines.push(
-    '## Executive Summary',
-    `- Technical Findings: ${technicalFindings.length}`,
-    `- Performance Routes Analyzed: ${performanceRecords.length}`,
-    `- Search Opportunities Identified: ${opportunities.length}`,
-    ''
-  );
-
-  await store.writeArtifact(run, 'report.md', reportLines.join('\n'));
-  await store.writeArtifact(run, 'report.json', {
+  const finalStatus: 'complete' | 'partial' | 'failed' = incompleteDomains.length ? 'partial' : 'complete';
+  const reportData = {
+    site: { id: site.site.id, name: site.site.name, domain: site.site.domain },
     runId: run.manifest.runId,
-    status: snapshotData.status,
+    status: finalStatus,
+    timestamp: new Date().toISOString(),
+    discoveredCount: urls.length,
+    auditedCount: urls.length,
     incompleteDomains,
     errors,
-    summary: snapshotData,
-  });
+    technicalFindings,
+    performanceMetrics: performanceRecords,
+    searchSnapshot,
+    opportunities,
+  };
+
+  await store.writeArtifact(run, 'report.md', renderConsolidatedMarkdownReport(reportData));
+  await store.writeArtifact(run, 'report.json', renderConsolidatedJsonReport(reportData));
+  await store.writeArtifact(run, 'report.csv', renderCsvReport(technicalFindings));
+  await store.writeArtifact(run, 'opportunities.csv', renderOpportunitiesCsvReport(opportunities));
   steps.push({ name: 'report', status: 'complete' });
 
-  const finalStatus = incompleteDomains.length ? 'partial' : 'complete';
   await store.finish(run, finalStatus, steps);
 
   return {

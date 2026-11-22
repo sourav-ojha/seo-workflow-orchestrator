@@ -1,6 +1,6 @@
 # SEO Workflow Orchestrator
 
-Local-first CLI for repeatable SEO discovery and audits. The current release implements site configuration, URL discovery, and SiteOne technical audits. Performance and Search Console adapters remain planned in the roadmap.
+Local-first CLI for repeatable SEO discovery and audits. Implements site configuration, URL discovery, SiteOne technical crawling, Unlighthouse lab performance audits, Google Search Console integration, deterministic opportunity detection, sequential workflow orchestration, and consolidated executive action-plan reporting.
 
 ## Requirements
 
@@ -17,21 +17,54 @@ pnpm seo sites list
 pnpm seo sites show sizetune
 pnpm seo tools list
 pnpm seo tools check
+
+# URL discovery
 pnpm seo discover sites/sizetune.yaml --url-list urls.txt
-pnpm seo audit sizetune --type technical --url-list urls.txt
+
+# Google Search Console authentication (read-only scope)
+pnpm seo auth gsc sizetune --client-id <id> --client-secret <secret>
+pnpm seo auth gsc sizetune --status
+
+# Full sequential audit workflow (discover -> technical -> performance -> search -> normalize -> snapshot -> report)
+pnpm seo audit sizetune
+
+# Individual domain audits
+pnpm seo audit sizetune --type technical
+pnpm seo audit sizetune --type performance --strategy mobile
+pnpm seo audit sizetune --type search
+
+# Opportunities, findings, and comparisons
+pnpm seo opportunities sizetune
+pnpm seo opportunities sizetune --format json
 pnpm seo findings sizetune
+pnpm seo compare sizetune
 pnpm seo report sizetune --format markdown
 ```
 
-`seo init` writes a staging-site starter configuration. Review `sites/sizetune.yaml` before running discovery. Discovery is HTTPS-only, stays on the configured origin, does not follow redirects, and defaults to a 50 URL limit. It writes a run manifest and inventory under `.seo-data/<site-id>/runs/`.
+## Features and Commands
 
-URL list files contain one absolute HTTPS URL per line. Blank lines and lines beginning with `#` are ignored. URLs from other origins are skipped.
+### Full Audit Orchestration (`seo audit <site>`)
 
-Technical audits require the separately installed SiteOne Crawler binary. Put `siteone-crawler` on `PATH` or set `SITEONE_CRAWLER_BIN` to its executable path; both `seo audit` and `seo tools check` honor this setting. `seo audit <site-id> --type technical` uses the configured sitemap unless `--url-list` is supplied. The audit runs SiteOne in single-page mode with a resource cap derived from the configured page limit, uses a ten-second per-request timeout and a separate 120-second process watchdog, and stores the manifest, normalized findings, raw JSON, stdout/stderr, and JSON/Markdown/CSV reports under `.seo-data/<site-id>/runs/<run-id>/`. The site-level finding index is `.seo-data/<site-id>/findings.json`.
+Running `seo audit <site>` executes a sequential end-to-end workflow:
+1. **`discover`**: Collects candidate URLs from configured sitemaps and/or `--url-list`, applies include/exclude filters, caps by `maxPages`, and writes `inventory.json`.
+2. **`technical`**: Executes SiteOne Crawler to inspect HTTP status codes, missing tags, canonicals, redirects, and robots directives, writing `technical-findings.json`.
+3. **`performance`**: Executes Unlighthouse headless audits with mobile/desktop strategies, writing lab metric records to `performance.json`.
+4. **`search`**: Queries Google Search Console for search metrics across queries and pages, evaluates 5 deterministic opportunity rules, and writes `search.json` and `opportunities.json`.
+5. **`normalize` & `snapshot`**: Combines data into a unified schema and stores historical snapshot metadata in `snapshot.json`.
+6. **`report`**: Generates consolidated `report.md`, `report.json`, `report.csv`, and `opportunities.csv`.
 
-Performance audits use the pinned Unlighthouse 0.20 runner: `seo audit <site-id> --type performance --strategy mobile|desktop --url-list urls.txt`. Unlighthouse requires its browser/runtime cache; the adapter uses a private `.cache/unlighthouse` directory and preserves raw reports per run. Each metric record is labeled `dataKind: "lab"`. Compare the two latest runs with `seo compare <site-id>`; only complete runs with matching strategy and config fingerprints are comparable.
+If an optional integration fails or is unconfigured, completed results persist, the run manifest is marked `partial`, the report explicitly notes the incomplete domain, and the process exits with a nonzero code.
 
-An audit is `partial` when SiteOne omits one or more requested seed pages; it exits nonzero and does not resolve findings missing from that run. Tool errors and malformed output are recorded as `failed`, distinct from a complete audit with zero findings. Normalization only maps supported SiteOne fields and finding codes; unsupported categories are omitted rather than inferred.
+### Search Console & Deterministic Opportunities (`seo opportunities <site>`)
+
+Authenticates locally using the read-only scope `https://www.googleapis.com/auth/webmasters.readonly`. Credentials are stored locally with mode `0o600` at `.seo-data/<site>/credentials/gsc-oauth.json`. All tokens are redacted in logs and outputs. Access can be revoked anytime via `seo auth gsc <site> --revoke` or at [Google Account Permissions](https://myaccount.google.com/permissions).
+
+Evaluates 5 deterministic rules:
+1. **High impressions, low CTR** (`high-impressions-low-ctr`): Queries/pages with impressions >= 100 and CTR < 2.0% within positions 1–20.
+2. **Striking distance keywords** (`striking-distance`): Queries ranking in average positions 4.0–20.0 with >= 50 impressions.
+3. **Declining performance** (`declining-performance`): Compares current vs. prior 28-day periods to catch pages with >= 20% click drop (and >= 10 clicks lost).
+4. **High impressions, low clicks pages** (`high-impressions-low-clicks`): Pages generating >= 500 impressions but <= 5 clicks.
+5. **Query cannibalization candidates** (`cannibalization-candidate`): Queries where multiple URLs receive significant impression share (>= 15%), labeled strictly as candidate signals requiring SERP verification.
 
 ## Development
 
