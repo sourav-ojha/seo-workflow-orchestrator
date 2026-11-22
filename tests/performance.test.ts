@@ -12,6 +12,11 @@ describe('lab performance records', () => {
     expect(record).toMatchObject({ dataKind: 'lab', strategy: 'mobile', sampleCount: 3, selectedSample: 'median', scores: { performance: 91 }, metrics: { lcpMs: 1200, inpMs: null, cls: 0.02 } });
   });
 
+  it('retains every route and emits one aggregate record', () => {
+    const records = normalizeLabReport([{ requestedUrl: 'https://example.test/a', lighthouseVersion: '13', categories: {}, audits: {} }, { requestedUrl: 'https://example.test/b', lighthouseVersion: '13', categories: {}, audits: {} }], 'desktop');
+    expect(records.map((record) => record.url)).toEqual(['https://example.test/a', 'https://example.test/b', '__aggregate__']);
+  });
+
   it('refuses incomplete and mismatched runs, compares compatible runs', () => {
     const metric = normalizeLabReport([{ url: 'https://example.test/', scores: { performance: 0.8 }, audits: { 'largest-contentful-paint': 1000 } }], 'mobile');
     const base: PerformanceSnapshot = { schemaVersion: 1, runId: 'a', status: 'complete', strategy: 'mobile', configFingerprint: 'same', metrics: metric };

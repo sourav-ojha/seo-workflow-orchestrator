@@ -12,17 +12,18 @@ import { renderPerformanceMarkdown } from './performance-reports.js';
 
 export async function runPerformanceAuditForSite(site: SiteConfig, strategy: 'mobile' | 'desktop', urlListPath?: string) {
   const store = new LocalRunStore(site.storage.path); const run = await store.start(site.site.id);
-  const urls = urlListPath ? parseUrlList(await readFile(urlListPath, 'utf8'), site.site.domain, site.discovery.maxPages).map((x) => x.url)
-    : site.discovery.sitemap.enabled ? (await discoverFromSitemaps(site.discovery.sitemap.urls, site.site.domain, site.discovery.maxPages, site.discovery.include, site.discovery.exclude)).map((x) => x.url) : [];
-  const filtered = applyUrlFilters([...new Set(urls)], site.discovery.include, site.discovery.exclude).slice(0, site.discovery.maxPages);
   try {
+    const urls = urlListPath ? parseUrlList(await readFile(urlListPath, 'utf8'), site.site.domain, site.discovery.maxPages).map((x) => x.url)
+      : site.discovery.sitemap.enabled ? (await discoverFromSitemaps(site.discovery.sitemap.urls, site.site.domain, site.discovery.maxPages, site.discovery.include, site.discovery.exclude)).map((x) => x.url) : [];
+    const filtered = applyUrlFilters([...new Set(urls)], site.discovery.include, site.discovery.exclude).slice(0, site.discovery.maxPages);
     if (!filtered.length) throw new Error('Performance audit has no in-scope URLs. Provide --url-list or configure a same-origin sitemap.');
     await store.writeInventory(run, filtered);
     const result = await runPerformanceAudit({ origin: site.site.domain, urls: filtered, outputDir: run.path, strategy, maxRoutes: site.discovery.maxPages });
-    const jsonFile = result.artifacts.find((f) => /(^|\/)lighthouse\.json$/.test(f)) ?? result.artifacts.find((f) => f.endsWith('.json'));
-    if (!jsonFile) throw new Error('Unlighthouse JSON reporter did not produce a JSON artifact.');
-    const raw = JSON.parse(await readFile(join(result.rawDir, jsonFile), 'utf8'));
-    const records = normalizeLabReport(raw, strategy, { unlighthouse: result.toolVersion, lighthouse: typeof raw.lighthouseVersion === 'string' ? raw.lighthouseVersion : null }, result.sampleCount, result.selectedSample);
+    const jsonFiles = result.artifacts.filter((f) => /(^|\/)lighthouse\.json$/.test(f));
+    if (!jsonFiles.length) throw new Error('Unlighthouse produced no Lighthouse JSON artifacts.');
+    const rawReports = await Promise.all(jsonFiles.map(async (file) => JSON.parse(await readFile(join(result.rawDir, file), 'utf8')) as unknown));
+    const firstReport = rawReports[0] as Record<string, unknown>;
+    const records = normalizeLabReport(rawReports, strategy, { unlighthouse: result.toolVersion, lighthouse: typeof firstReport.lighthouseVersion === 'string' ? firstReport.lighthouseVersion : null }, result.sampleCount, result.selectedSample);
     const audited = new Set(records.map((record) => record.url));
     const complete = result.requestedUrls.every((url) => audited.has(url));
     const snapshot: PerformanceSnapshot = { schemaVersion: 1, runId: run.manifest.runId, status: complete ? 'complete' : 'partial', strategy, configFingerprint: result.configFingerprint, metrics: records };
