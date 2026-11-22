@@ -8,10 +8,10 @@ export interface PerformanceSnapshot {
   configFingerprint: string;
   metrics: LabMetricRecord[];
 }
-export interface PerformanceComparison { comparable: boolean; reason?: string; strategy?: string; changes: Array<{ url: string; metric: string; before: number | null; after: number | null; delta: number | null }> }
+export interface PerformanceComparison { dataKind: 'lab'; comparable: boolean; reason?: string; strategy?: string; changes: Array<{ url: string; metric: string; before: number | null; after: number | null; delta: number | null }> }
 
 export function comparePerformanceRuns(before: PerformanceSnapshot, after: PerformanceSnapshot): PerformanceComparison {
-  const reject = (reason: string): PerformanceComparison => ({ comparable: false, reason, changes: [] });
+  const reject = (reason: string): PerformanceComparison => ({ dataKind: 'lab', comparable: false, reason, changes: [] });
   if (before.status !== 'complete' || after.status !== 'complete') return reject('Only complete performance runs can be compared.');
   if (before.strategy !== after.strategy) return reject('Performance strategies differ.');
   if (before.configFingerprint !== after.configFingerprint) return reject('Performance configuration fingerprints differ.');
@@ -27,5 +27,6 @@ export function comparePerformanceRuns(before: PerformanceSnapshot, after: Perfo
       return { url: current.url, metric: key, before: a, after: b, delta: a === null || b === null ? null : b - a };
     });
   });
-  return { comparable: true, strategy: before.strategy, changes };
+  if (!changes.length) return reject('The runs have no overlapping route records with compatible metric schemas.');
+  return { dataKind: 'lab', comparable: true, strategy: before.strategy, changes };
 }
