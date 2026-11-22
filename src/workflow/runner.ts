@@ -8,6 +8,7 @@ import { applyUrlFilters } from '../discovery/filters.js';
 import { SiteOneAdapter } from '../technical/siteone-adapter.js';
 import { normalizeSiteOneReport, type TechnicalFinding } from '../technical/siteone-normalizer.js';
 import { reconcileFindings } from '../technical/findings.js';
+import { readFindings } from '../technical/audit.js';
 import { runPerformanceAudit } from '../technical/performance-adapter.js';
 import { normalizeLabReport, type LabMetricRecord } from '../technical/performance-normalizer.js';
 import { FileOAuthCredentialStore } from '../search/credentials/file-store.js';
@@ -119,7 +120,8 @@ export async function runAuditWorkflow(
           maxVisitedUrls: Math.min(1000, Math.max(urls.length, site.discovery.maxPages * 20)),
         });
         const normalized = normalizeSiteOneReport(toolResult.report, site.site.domain, join('runs', run.manifest.runId, 'raw', 'siteone.json'));
-        technicalFindings = reconcileFindings([], normalized.findings, { auditedUrls: urls, completeSite: true });
+        const previous = await readFindings(site);
+        technicalFindings = reconcileFindings(previous, normalized.findings, { auditedUrls: urls, completeSite: true });
         steps.push({ name: 'technical', status: 'complete', itemCount: technicalFindings.length });
       }
       await store.writeArtifact(run, 'technical-findings.json', { schemaVersion: 1, findings: technicalFindings });
@@ -136,6 +138,13 @@ export async function runAuditWorkflow(
 
   // Step 3: Performance (Lab)
   if (site.audits?.performance !== false && site.integrations?.unlighthouse?.enabled !== false) {
+    const configuredStrategies = site.integrations?.unlighthouse?.strategy;
+    const perfStrategy: 'mobile' | 'desktop' = (Array.isArray(configuredStrategies) && configuredStrategies.includes('mobile'))
+      ? 'mobile'
+      : (Array.isArray(configuredStrategies) && configuredStrategies[0] === 'desktop')
+        ? 'desktop'
+        : 'mobile';
+    let perfConfigFingerprint = `${perfStrategy}-${site.discovery.maxPages}`;
     try {
       if (customRunners?.performanceFn) {
         const res = await customRunners.performanceFn(site, urls, run.path);
@@ -147,20 +156,29 @@ export async function runAuditWorkflow(
           origin: site.site.domain,
           urls,
           outputDir: run.path,
-          strategy: 'mobile',
+          strategy: perfStrategy,
           maxRoutes: site.discovery.maxPages,
         });
+        perfConfigFingerprint = result.configFingerprint;
         const jsonFiles = result.artifacts.filter((f) => /(^|\/)lighthouse\.json$/.test(f));
         if (jsonFiles.length) {
           const rawReports = await Promise.all(jsonFiles.map(async (file) => JSON.parse(await readFile(join(result.rawDir, file), 'utf8')) as unknown));
           const firstReport = rawReports[0] as Record<string, unknown>;
-          performanceRecords = normalizeLabReport(rawReports, 'mobile', { unlighthouse: result.toolVersion, lighthouse: typeof firstReport?.lighthouseVersion === 'string' ? firstReport.lighthouseVersion : null }, result.sampleCount, result.selectedSample);
+          performanceRecords = normalizeLabReport(rawReports, perfStrategy, { unlighthouse: result.toolVersion, lighthouse: typeof firstReport?.lighthouseVersion === 'string' ? firstReport.lighthouseVersion : null }, result.sampleCount, result.selectedSample);
           steps.push({ name: 'performance', status: 'complete', itemCount: performanceRecords.length });
         } else {
           throw new Error('Unlighthouse produced no report artifacts');
         }
       }
-      await store.writeArtifact(run, 'performance.json', { schemaVersion: 1, strategy: 'mobile', metrics: performanceRecords });
+      const perfStatus = steps.find((s) => s.name === 'performance')?.status === 'complete' ? 'complete' : 'partial';
+      await store.writeArtifact(run, 'performance.json', {
+        schemaVersion: 1,
+        runId: run.manifest.runId,
+        status: perfStatus,
+        strategy: perfStrategy,
+        configFingerprint: perfConfigFingerprint,
+        metrics: performanceRecords,
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       steps.push({ name: 'performance', status: 'failed', error: message });
