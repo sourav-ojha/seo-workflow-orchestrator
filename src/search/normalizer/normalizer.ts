@@ -86,9 +86,15 @@ export function normalizeSearchData(options: NormalizeSearchDataOptions): Search
     };
   });
 
-  // Calculate totals across measured page records (or measured query records if pages empty)
+  // Calculate totals across measured page records (or measured query records, or query-and-page if pages/queries are empty)
   const measuredSource = byPage.filter((p) => p.measured && p.impressions !== null);
-  const fallbackSource = measuredSource.length ? measuredSource : byQuery.filter((q) => q.measured && q.impressions !== null);
+  const fallbackQuery = byQuery.filter((q) => q.measured && q.impressions !== null);
+  const fallbackQueryAndPage = byQueryAndPage.filter((qp) => qp.measured && qp.impressions !== null);
+  const fallbackSource = measuredSource.length
+    ? measuredSource
+    : fallbackQuery.length
+      ? fallbackQuery
+      : fallbackQueryAndPage;
 
   let totalClicks = 0;
   let totalImpressions = 0;

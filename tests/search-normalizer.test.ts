@@ -109,4 +109,23 @@ describe('Search Console Data Normalizer', () => {
     expect(snapshot.totals.averagePosition).toBeCloseTo(5.0, 2);
     expect(snapshot.coverageLimitation).toContain('top-row aggregated sample');
   });
+
+  it('falls back to queryAndPage for totals calculation when byPage and byQuery are empty', () => {
+    const rawByQueryAndPage: GscRawRow[] = [
+      { keys: ['query a', 'https://sizetune.com/p1'], clicks: 5, impressions: 50, ctr: 0.1, position: 3.0 },
+      { keys: ['query b', 'https://sizetune.com/p2'], clicks: 15, impressions: 150, ctr: 0.1, position: 5.0 },
+    ];
+
+    const snapshot = normalizeSearchData({
+      siteId: 'sizetune',
+      property: 'sc-domain:sizetune.com',
+      dateRange: { startDate: '2026-10-25', endDate: '2026-11-21' },
+      rawByQueryAndPage,
+    });
+
+    expect(snapshot.totals.clicks).toBe(20);
+    expect(snapshot.totals.impressions).toBe(200);
+    expect(snapshot.totals.ctr).toBeCloseTo(0.1);
+    expect(snapshot.totals.averagePosition).toBeCloseTo((3.0 * 50 + 5.0 * 150) / 200);
+  });
 });
