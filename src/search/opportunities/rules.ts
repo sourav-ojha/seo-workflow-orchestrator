@@ -200,16 +200,26 @@ export function detectOpportunities(
   }
 
   // Rule 5: Query cannibalization candidate (overlap-only)
-  const queryGroupMap = new Map<string, Array<{ page: string; impressions: number; clicks: number }>>();
+  const queryGroupMap = new Map<string, Map<string, { impressions: number; clicks: number }>>();
   for (const item of current.byQueryAndPage) {
     if (!item.measured || !item.query || !item.page || item.impressions === null || item.clicks === null) continue;
-    const list = queryGroupMap.get(item.query) ?? [];
-    list.push({ page: item.page, impressions: item.impressions, clicks: item.clicks });
-    queryGroupMap.set(item.query, list);
+    let pageMap = queryGroupMap.get(item.query);
+    if (!pageMap) {
+      pageMap = new Map();
+      queryGroupMap.set(item.query, pageMap);
+    }
+    const existing = pageMap.get(item.page);
+    if (existing) {
+      existing.impressions += item.impressions;
+      existing.clicks += item.clicks;
+    } else {
+      pageMap.set(item.page, { impressions: item.impressions, clicks: item.clicks });
+    }
   }
 
-  for (const [query, pageEntries] of queryGroupMap.entries()) {
-    if (pageEntries.length < config.cannibalizationCandidate.minPages) continue;
+  for (const [query, pageMap] of queryGroupMap.entries()) {
+    if (pageMap.size < config.cannibalizationCandidate.minPages) continue;
+    const pageEntries = [...pageMap.entries()].map(([page, stats]) => ({ page, ...stats }));
     const totalQueryImpressions = pageEntries.reduce((sum, p) => sum + p.impressions, 0);
     if (totalQueryImpressions < config.cannibalizationCandidate.minQueryImpressions) continue;
 

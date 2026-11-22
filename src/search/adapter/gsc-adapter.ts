@@ -16,6 +16,13 @@ const GSC_TIMEZONE = 'America/Los_Angeles';
 const COVERAGE_LIMITATION_NOTICE =
   'Search Console data reflects top-row aggregated samples; queries and pages below privacy thresholds or long-tail impressions are omitted by Google.';
 
+class NonRetryableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NonRetryableError';
+  }
+}
+
 export class SearchConsoleAdapter {
   private readonly fetchFn: typeof fetch;
   private readonly pageSize: number;
@@ -139,9 +146,9 @@ export class SearchConsoleAdapter {
         const errMessage = typeof errorBody === 'object' && errorBody !== null
           ? JSON.stringify(errorBody)
           : response.statusText;
-        throw new Error(`Google Search Console API error (${status}): ${errMessage}`);
+        throw new NonRetryableError(`Google Search Console API error (${status}): ${errMessage}`);
       } catch (error) {
-        if (attempt > this.maxRetries) {
+        if (error instanceof NonRetryableError || attempt > this.maxRetries) {
           throw error;
         }
         await new Promise((resolve) => setTimeout(resolve, delay));
@@ -153,8 +160,9 @@ export class SearchConsoleAdapter {
   }
 
   private async preserveRawResponse(request: GscQueryRequest, rows: GscRawRow[]): Promise<string[]> {
+    const dataState = request.dataState ?? 'final';
     const dimKey = request.dimensions.join('-') || 'all';
-    const relativePath = join('raw', `gsc-${dimKey}-${request.startDate}-${request.endDate}.json`);
+    const relativePath = join('raw', `gsc-${dimKey}-${dataState}-${request.startDate}-${request.endDate}.json`);
     const fullPath = join(request.outputDir, relativePath);
 
     await mkdir(dirname(fullPath), { recursive: true });

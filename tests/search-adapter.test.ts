@@ -117,6 +117,38 @@ describe('SearchConsoleAdapter', () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
+  it('fails immediately without retrying on non-retryable 4xx client errors like 403 Forbidden', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'seo-gsc-adapter-'));
+    tempDirs.push(root);
+
+    const mockFetch = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 403,
+      statusText: 'Forbidden',
+      json: async () => ({ error: { message: 'User does not have access to property', code: 403 } }),
+    });
+
+    const adapter = new SearchConsoleAdapter({
+      fetchFn: mockFetch as unknown as typeof fetch,
+      initialRetryDelayMs: 10,
+      maxRetries: 3,
+    });
+
+    await expect(
+      adapter.query({
+        property: 'sc-domain:sizetune.com',
+        accessToken: 'mock-valid-token',
+        startDate: '2026-10-25',
+        endDate: '2026-11-21',
+        dimensions: ['query'],
+        outputDir: root,
+      })
+    ).rejects.toThrow(/Google Search Console API error \(403\)/);
+
+    // Must NOT have retried
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('handles empty responses and omitted date rows gracefully', async () => {
     const root = await mkdtemp(join(tmpdir(), 'seo-gsc-adapter-'));
     tempDirs.push(root);
