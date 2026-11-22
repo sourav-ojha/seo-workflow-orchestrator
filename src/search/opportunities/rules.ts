@@ -1,0 +1,250 @@
+import { createHash } from 'node:crypto';
+import type { SearchMetricsSnapshot } from '../normalizer/types.js';
+import type { Opportunity } from './types.js';
+
+export interface OpportunityRuleConfig {
+  highImpressionsLowCtr: {
+    minImpressions: number;
+    maxCtr: number;
+    maxPosition: number;
+  };
+  strikingDistance: {
+    minPosition: number;
+    maxPosition: number;
+    minImpressions: number;
+  };
+  decliningPerformance: {
+    minPriorClicks: number;
+    maxClickChangePct: number;
+    minAbsoluteClickDrop: number;
+  };
+  highImpressionsLowClicks: {
+    minImpressions: number;
+    maxClicks: number;
+  };
+  cannibalizationCandidate: {
+    minQueryImpressions: number;
+    minPages: number;
+    minSharePct: number;
+  };
+}
+
+export const DEFAULT_OPPORTUNITY_CONFIG: OpportunityRuleConfig = {
+  highImpressionsLowCtr: {
+    minImpressions: 100,
+    maxCtr: 0.02,
+    maxPosition: 20.0,
+  },
+  strikingDistance: {
+    minPosition: 4.0,
+    maxPosition: 20.0,
+    minImpressions: 50,
+  },
+  decliningPerformance: {
+    minPriorClicks: 10,
+    maxClickChangePct: -0.2,
+    minAbsoluteClickDrop: 10,
+  },
+  highImpressionsLowClicks: {
+    minImpressions: 500,
+    maxClicks: 5,
+  },
+  cannibalizationCandidate: {
+    minQueryImpressions: 100,
+    minPages: 2,
+    minSharePct: 0.15,
+  },
+};
+
+function generateId(ruleId: string, key: string): string {
+  const hash = createHash('sha256').update(`${ruleId}:${key}`).digest('hex').slice(0, 10);
+  return `opp_${ruleId}_${hash}`;
+}
+
+export function detectOpportunities(
+  current: SearchMetricsSnapshot,
+  prior?: SearchMetricsSnapshot,
+  configOverrides?: Partial<OpportunityRuleConfig>
+): Opportunity[] {
+  const config: OpportunityRuleConfig = {
+    highImpressionsLowCtr: { ...DEFAULT_OPPORTUNITY_CONFIG.highImpressionsLowCtr, ...configOverrides?.highImpressionsLowCtr },
+    strikingDistance: { ...DEFAULT_OPPORTUNITY_CONFIG.strikingDistance, ...configOverrides?.strikingDistance },
+    decliningPerformance: { ...DEFAULT_OPPORTUNITY_CONFIG.decliningPerformance, ...configOverrides?.decliningPerformance },
+    highImpressionsLowClicks: { ...DEFAULT_OPPORTUNITY_CONFIG.highImpressionsLowClicks, ...configOverrides?.highImpressionsLowClicks },
+    cannibalizationCandidate: { ...DEFAULT_OPPORTUNITY_CONFIG.cannibalizationCandidate, ...configOverrides?.cannibalizationCandidate },
+  };
+
+  const opportunities: Opportunity[] = [];
+
+  // Rule 1: High impressions, low CTR
+  for (const item of current.byQuery) {
+    if (!item.measured || item.impressions === null || item.clicks === null || item.ctr === null || item.position === null) continue;
+    const { minImpressions, maxCtr, maxPosition } = config.highImpressionsLowCtr;
+    if (item.impressions >= minImpressions && item.ctr < maxCtr && item.position <= maxPosition) {
+      const confidence = item.impressions >= minImpressions * 5 ? 'high' : 'medium';
+      opportunities.push({
+        id: generateId('high-impressions-low-ctr', item.query ?? ''),
+        ruleId: 'high-impressions-low-ctr',
+        category: 'search',
+        title: `Low CTR on high-impression query: '${item.query}'`,
+        target: { query: item.query },
+        inputs: {
+          impressions: item.impressions,
+          clicks: item.clicks,
+          ctr: Number(item.ctr.toFixed(4)),
+          position: Number(item.position.toFixed(2)),
+        },
+        thresholds: { minImpressions, maxCtr, maxPosition },
+        confidence,
+        isCandidate: false,
+        explanation: `Query '${item.query}' generated ${item.impressions} impressions with ${(item.ctr * 100).toFixed(2)}% CTR (below ${(maxCtr * 100).toFixed(1)}% threshold) at average position ${item.position.toFixed(1)}. Improving title tags and meta descriptions could yield additional clicks.`,
+        suggestedAction: 'Review and optimize title and meta description to improve organic click-through rate.',
+      });
+    }
+  }
+
+  // Rule 2: Striking distance keywords
+  for (const item of current.byQuery) {
+    if (!item.measured || item.impressions === null || item.clicks === null || item.position === null) continue;
+    const { minPosition, maxPosition, minImpressions } = config.strikingDistance;
+    if (item.position >= minPosition && item.position <= maxPosition && item.impressions >= minImpressions) {
+      const confidence = item.position <= 10.0 && item.impressions >= minImpressions * 2 ? 'high' : 'medium';
+      opportunities.push({
+        id: generateId('striking-distance', item.query ?? ''),
+        ruleId: 'striking-distance',
+        category: 'search',
+        title: `Striking distance query: '${item.query}'`,
+        target: { query: item.query },
+        inputs: {
+          position: Number(item.position.toFixed(2)),
+          impressions: item.impressions,
+          clicks: item.clicks,
+          ctr: Number((item.ctr ?? 0).toFixed(4)),
+        },
+        thresholds: { minPosition, maxPosition, minImpressions },
+        confidence,
+        isCandidate: false,
+        explanation: `Query '${item.query}' ranks at average position ${item.position.toFixed(1)} with ${item.impressions} impressions. Targeted on-page optimization, content depth, and internal linking could elevate it into top organic positions.`,
+        suggestedAction: 'Enhance target page content depth, ensure primary keyword alignment in headings, and add relevant internal links.',
+      });
+    }
+  }
+
+  // Rule 3: Declining performance
+  if (prior) {
+    const priorPageMap = new Map(prior.byPage.filter((p) => p.measured && p.page).map((p) => [p.page!, p]));
+    const comparisonPeriod = { current: current.dateRange, prior: prior.dateRange };
+    const { minPriorClicks, maxClickChangePct, minAbsoluteClickDrop } = config.decliningPerformance;
+
+    for (const pageItem of current.byPage) {
+      if (!pageItem.measured || !pageItem.page || pageItem.clicks === null || pageItem.impressions === null) continue;
+      const priorItem = priorPageMap.get(pageItem.page);
+      if (!priorItem || priorItem.clicks === null || priorItem.impressions === null) continue;
+
+      if (priorItem.clicks >= minPriorClicks) {
+        const clickDrop = priorItem.clicks - pageItem.clicks;
+        const clickChangePct = priorItem.clicks > 0 ? (pageItem.clicks - priorItem.clicks) / priorItem.clicks : 0;
+
+        if (clickChangePct <= maxClickChangePct && clickDrop >= minAbsoluteClickDrop) {
+          const confidence = clickDrop >= minAbsoluteClickDrop * 3 ? 'high' : 'medium';
+          opportunities.push({
+            id: generateId('declining-performance', pageItem.page),
+            ruleId: 'declining-performance',
+            category: 'search',
+            title: `Declining search performance: ${pageItem.page}`,
+            target: { page: pageItem.page },
+            inputs: {
+              currentClicks: pageItem.clicks,
+              priorClicks: priorItem.clicks,
+              clickDrop,
+              clickChangePct: Number(clickChangePct.toFixed(4)),
+              currentImpressions: pageItem.impressions,
+              priorImpressions: priorItem.impressions,
+            },
+            thresholds: { minPriorClicks, maxClickChangePct, minAbsoluteClickDrop },
+            comparisonPeriod,
+            confidence,
+            isCandidate: false,
+            explanation: `Clicks for '${pageItem.page}' dropped by ${Math.abs(clickChangePct * 100).toFixed(1)}% (-${clickDrop} clicks, from ${priorItem.clicks} to ${pageItem.clicks}) compared to the prior period (${prior.dateRange.startDate}..${prior.dateRange.endDate} vs ${current.dateRange.startDate}..${current.dateRange.endDate}).`,
+            suggestedAction: 'Inspect recent content changes, check Search Console indexing status for the URL, and analyze SERP competitors for ranking shifts.',
+          });
+        }
+      }
+    }
+  }
+
+  // Rule 4: High impressions, low clicks pages
+  for (const item of current.byPage) {
+    if (!item.measured || !item.page || item.impressions === null || item.clicks === null) continue;
+    const { minImpressions, maxClicks } = config.highImpressionsLowClicks;
+    if (item.impressions >= minImpressions && item.clicks <= maxClicks) {
+      const confidence = item.impressions >= minImpressions * 2 ? 'high' : 'medium';
+      opportunities.push({
+        id: generateId('high-impressions-low-clicks', item.page),
+        ruleId: 'high-impressions-low-clicks',
+        category: 'search',
+        title: `High impression, low click page: ${item.page}`,
+        target: { page: item.page },
+        inputs: {
+          impressions: item.impressions,
+          clicks: item.clicks,
+          ctr: Number((item.ctr ?? 0).toFixed(4)),
+        },
+        thresholds: { minImpressions, maxClicks },
+        confidence,
+        isCandidate: false,
+        explanation: `Page '${item.page}' generated ${item.impressions} impressions but only ${item.clicks} clicks (CTR ${((item.ctr ?? 0) * 100).toFixed(2)}%). High visibility with low traffic indicates poor snippet appeal or search intent mismatch.`,
+        suggestedAction: 'Audit page title, meta description, and primary search intent to make search snippets more compelling.',
+      });
+    }
+  }
+
+  // Rule 5: Query cannibalization candidate (overlap-only)
+  const queryGroupMap = new Map<string, Array<{ page: string; impressions: number; clicks: number }>>();
+  for (const item of current.byQueryAndPage) {
+    if (!item.measured || !item.query || !item.page || item.impressions === null || item.clicks === null) continue;
+    const list = queryGroupMap.get(item.query) ?? [];
+    list.push({ page: item.page, impressions: item.impressions, clicks: item.clicks });
+    queryGroupMap.set(item.query, list);
+  }
+
+  for (const [query, pageEntries] of queryGroupMap.entries()) {
+    if (pageEntries.length < config.cannibalizationCandidate.minPages) continue;
+    const totalQueryImpressions = pageEntries.reduce((sum, p) => sum + p.impressions, 0);
+    if (totalQueryImpressions < config.cannibalizationCandidate.minQueryImpressions) continue;
+
+    // Filter pages that receive meaningful share
+    const qualifyingPages = pageEntries.filter(
+      (p) => p.impressions / totalQueryImpressions >= config.cannibalizationCandidate.minSharePct
+    );
+
+    if (qualifyingPages.length >= config.cannibalizationCandidate.minPages) {
+      const sortedPages = [...qualifyingPages].sort((a, b) => b.impressions - a.impressions);
+      opportunities.push({
+        id: generateId('cannibalization-candidate', query),
+        ruleId: 'cannibalization-candidate',
+        category: 'search',
+        title: `Query cannibalization candidate: '${query}'`,
+        target: { query, pages: sortedPages.map((p) => p.page) },
+        inputs: {
+          query,
+          totalQueryImpressions,
+          qualifyingPagesCount: qualifyingPages.length,
+          topPageImpressions: sortedPages[0]?.impressions ?? 0,
+          secondPageImpressions: sortedPages[1]?.impressions ?? 0,
+        },
+        thresholds: {
+          minQueryImpressions: config.cannibalizationCandidate.minQueryImpressions,
+          minPages: config.cannibalizationCandidate.minPages,
+          minSharePct: config.cannibalizationCandidate.minSharePct,
+        },
+        confidence: 'medium', // Candidate only
+        isCandidate: true,
+        explanation: `Multiple pages (${sortedPages.map((p) => `'${p.page}'`).join(', ')}) receive impressions for the same query '${query}' with shared visibility. This is a candidate signal and requires manual SERP inspection to determine whether pages target distinct intents or compete.`,
+        suggestedAction: 'Inspect SERP ranking URLs to confirm whether Google alternates between pages; if competing, consider consolidating content or clarifying canonical signals.',
+      });
+    }
+  }
+
+  return opportunities.sort((a, b) => a.id.localeCompare(b.id));
+}
