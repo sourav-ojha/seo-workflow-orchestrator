@@ -3,7 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24" },
+  "engines": {
+    "node": ">=24"
+  },
   "packageManager": "pnpm@11.17.0",
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -19,6 +21,7 @@
     "@types/node": "^24.0.0",
     "tsx": "^4.20.0",
     "typescript": "^5.9.0",
+    "unlighthouse": "0.20.0",
     "vitest": "^3.2.0"
   }
 }
