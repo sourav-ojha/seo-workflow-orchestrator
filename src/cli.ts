@@ -12,6 +12,7 @@ import { inspectTools } from './tools/check.js';
 import { loadSiteConfig } from './config/sites.js';
 import { readFindings, runTechnicalAudit } from './technical/audit.js';
 import { renderCsvReport, renderJsonReport, renderMarkdownReport } from './technical/reports.js';
+import { compareLatestPerformance, runPerformanceAuditForSite } from './technical/performance-audit.js';
 
 const cli = new Command().name('seo').description('Local SEO workflow orchestrator').version('0.1.0');
 cli.command('init').description('Create a starter site configuration').action(async () => {
@@ -107,10 +108,17 @@ cli.command('audit <siteId>')
   .description('Run a bounded technical SEO audit')
   .requiredOption('--type <type>', 'audit domain (technical)')
   .option('--url-list <path>', 'optional newline-delimited, same-origin URL list')
-  .action(async (siteId: string, options: { type: string; urlList?: string }) => {
-    if (options.type !== 'technical') { console.error(`Unsupported audit type: ${options.type}`); process.exitCode = 2; return; }
+  .option('--strategy <strategy>', 'lab strategy (mobile or desktop)', 'mobile')
+  .action(async (siteId: string, options: { type: string; urlList?: string; strategy: string }) => {
+    if (!['technical', 'performance'].includes(options.type)) { console.error(`Unsupported audit type: ${options.type}`); process.exitCode = 2; return; }
     try {
       const site = await loadSiteConfig(siteId);
+      if (options.type === 'performance') {
+        if (options.strategy !== 'mobile' && options.strategy !== 'desktop') throw new Error('--strategy must be mobile or desktop');
+        const result = await runPerformanceAuditForSite(site, options.strategy, options.urlList);
+        console.log(`Performance audit ${result.status}. Run: ${result.runId}. URLs: ${result.metrics.length}`);
+        return;
+      }
       const result = await runTechnicalAudit(site, options.urlList);
       console.log(`Audit ${result.status}. Run: ${result.runId}. Findings: ${result.findings.length}`);
       if (result.status !== 'complete' && result.error) { console.error(result.error); process.exitCode = 1; }
@@ -119,6 +127,10 @@ cli.command('audit <siteId>')
       process.exitCode = 1;
     }
   });
+cli.command('compare <siteId>').description('Compare the two latest complete performance runs').action(async (siteId: string) => {
+  try { console.log(JSON.stringify(await compareLatestPerformance(await loadSiteConfig(siteId)), null, 2)); }
+  catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }
+});
 cli.command('findings <siteId>').description('List the latest technical findings').action(async (siteId: string) => {
   try { console.log(JSON.stringify(await readFindings(await loadSiteConfig(siteId)), null, 2)); }
   catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }
