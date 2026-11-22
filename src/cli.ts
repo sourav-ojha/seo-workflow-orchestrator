@@ -117,6 +117,7 @@ cli.command('audit <siteId>')
         if (options.strategy !== 'mobile' && options.strategy !== 'desktop') throw new Error('--strategy must be mobile or desktop');
         const result = await runPerformanceAuditForSite(site, options.strategy, options.urlList);
         console.log(`Performance audit ${result.status}. Run: ${result.runId}. URLs: ${result.metrics.length}`);
+        if (result.status !== 'complete') { console.error('Performance audit is incomplete; this run cannot be used for comparison.'); process.exitCode = 1; }
         return;
       }
       const result = await runTechnicalAudit(site, options.urlList);

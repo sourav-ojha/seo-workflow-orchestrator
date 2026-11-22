@@ -36,20 +36,24 @@ async function listFiles(dir: string, prefix = ''): Promise<string[]> {
 
 function run(command: string, args: string[], cwd: string, timeoutMs: number): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolveRun, reject) => {
-    const child = spawn(command, args, { cwd, shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env } });
+    const child = spawn(command, args, { cwd, shell: false, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env } });
     let stdout = ''; let stderr = ''; let byteCount = 0;
     let scanCompleted = false;
     const onData = (target: 'stdout' | 'stderr') => (chunk: Buffer) => {
       byteCount += chunk.length;
-      if (byteCount > 25 * 1024 * 1024) { child.kill('SIGKILL'); return; }
+      if (byteCount > 25 * 1024 * 1024) { killProcess(); return; }
       if (target === 'stdout') stdout += chunk.toString('utf8'); else stderr += chunk.toString('utf8');
       if (!scanCompleted && /Unlighthouse has finished scanning/i.test(`${stdout}\n${stderr}`)) {
         scanCompleted = true;
-        child.kill('SIGTERM');
+        killProcess('SIGTERM');
       }
     };
+    const killProcess = (signal: NodeJS.Signals = 'SIGKILL') => {
+      if (process.platform !== 'win32' && child.pid) { try { process.kill(-child.pid, signal); } catch {} }
+      else child.kill(signal);
+    };
     child.stdout.on('data', onData('stdout')); child.stderr.on('data', onData('stderr'));
-    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+    const timer = setTimeout(() => killProcess('SIGKILL'), timeoutMs);
     child.once('error', (error) => { clearTimeout(timer); reject(error); });
     child.once('close', (code, signal) => {
       clearTimeout(timer);
