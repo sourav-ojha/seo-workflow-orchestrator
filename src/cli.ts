@@ -142,6 +142,14 @@ auth
       const tokens = await serverHandle.result;
       await store.saveCredentials(site.site.id, tokens);
       console.log(`Successfully stored Google Search Console credentials for '${site.site.id}'.`);
+
+      const targetProperty = site.integrations?.searchConsole?.property ?? `sc-domain:${new URL(site.site.domain).hostname}`;
+      const verification = await verifyPropertyAccess(targetProperty, tokens.accessToken);
+      if (verification.accessible) {
+        console.log(`Verified access to Search Console property '${targetProperty}' (permission: ${verification.permissionLevel ?? 'authorized'}).`);
+      } else {
+        console.warn(`Warning: Property '${targetProperty}' could not be verified automatically: ${verification.error}`);
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(redactTokens(`Authentication failed: ${message}`));

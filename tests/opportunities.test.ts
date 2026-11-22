@@ -172,6 +172,25 @@ describe('Deterministic Opportunity Rules', () => {
       expect(opps[0]?.explanation).toContain('SERP');
     });
 
+    it('consolidates impressions across duplicate or multi-day rows for the same (query, page) pair', () => {
+      const partitioned = createMockSnapshot({
+        byQueryAndPage: [
+          // Day 1 for page 1: 50 impressions
+          { query: 'image compressor', page: 'https://sizetune.com/compress', clicks: 5, impressions: 50, ctr: 0.1, position: 5.0, dataKind: 'search', dataState: 'final', measured: true },
+          // Day 2 for page 1: 50 impressions (total for page 1 = 100)
+          { query: 'image compressor', page: 'https://sizetune.com/compress', clicks: 5, impressions: 50, ctr: 0.1, position: 5.0, dataKind: 'search', dataState: 'final', measured: true },
+          // Page 2: 100 impressions
+          { query: 'image compressor', page: 'https://sizetune.com/tools/compress', clicks: 8, impressions: 100, ctr: 0.08, position: 6.0, dataKind: 'search', dataState: 'final', measured: true },
+        ],
+      });
+
+      const opps = detectOpportunities(partitioned).filter((o) => o.ruleId === 'cannibalization-candidate');
+      expect(opps).toHaveLength(1);
+      expect(opps[0]?.target.pages).toEqual(['https://sizetune.com/compress', 'https://sizetune.com/tools/compress']);
+      expect(opps[0]?.inputs.totalQueryImpressions).toBe(200);
+      expect(opps[0]?.inputs.qualifyingPagesCount).toBe(2);
+    });
+
     it('does NOT trigger when one page dominates and the other is negligible noise (< 15% share)', () => {
       // 1 page with 190 impressions (95%), 2nd page with 10 impressions (5% < 15%)
       const dominant = createMockSnapshot({

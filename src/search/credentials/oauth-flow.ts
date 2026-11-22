@@ -39,6 +39,7 @@ export function getRevocationInstructions(): string {
 export interface CallbackServerOptions {
   expectedState: string;
   port?: number;
+  timeoutMs?: number;
   exchangeCode?: (code: string) => Promise<OAuthTokens>;
 }
 
@@ -85,6 +86,8 @@ export interface CallbackServerHandle {
 
 export function handleOAuthCallbackServer(options: CallbackServerOptions): CallbackServerHandle {
   let server: Server;
+  let timer: NodeJS.Timeout | undefined;
+
   let resolveReady: (value: { port: number }) => void;
   let rejectReady: (reason?: unknown) => void;
   const ready = new Promise<{ port: number }>((res, rej) => {
@@ -95,9 +98,23 @@ export function handleOAuthCallbackServer(options: CallbackServerOptions): Callb
   let resolveResult: (value: OAuthTokens) => void;
   let rejectResult: (reason?: unknown) => void;
   const result = new Promise<OAuthTokens>((res, rej) => {
-    resolveResult = res;
-    rejectResult = rej;
+    resolveResult = (val) => {
+      if (timer) clearTimeout(timer);
+      res(val);
+    };
+    rejectResult = (reason) => {
+      if (timer) clearTimeout(timer);
+      rej(reason);
+    };
   });
+
+  const timeoutMs = options.timeoutMs ?? 120000;
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      server.close();
+      rejectResult(new Error(`OAuth callback server timed out after ${timeoutMs}ms waiting for user authorization`));
+    }, timeoutMs);
+  }
 
   server = createServer(async (req, res) => {
     try {
