@@ -34,26 +34,23 @@ async function listFiles(dir: string, prefix = ''): Promise<string[]> {
   return nested.flat();
 }
 
-function run(command: string, args: string[], cwd: string, timeoutMs: number): Promise<{ stdout: string; stderr: string }> {
+function run(command: string, args: string[], cwd: string, timeoutMs: number, cacheDir: string): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolveRun, reject) => {
-    const child = spawn(command, args, { cwd, shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env } });
-    let stdout = ''; let stderr = ''; let byteCount = 0;
-    let scanCompleted = false;
+    const child = spawn(command, args, { cwd, shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, UNLIGHTHOUSE_RUNTIME_CACHE: cacheDir } });
+    let stdout = ''; let stderr = ''; let byteCount = 0; let timedOut = false; let outputExceeded = false;
     const onData = (target: 'stdout' | 'stderr') => (chunk: Buffer) => {
       byteCount += chunk.length;
-      if (byteCount > 25 * 1024 * 1024) { child.kill('SIGKILL'); return; }
+      if (byteCount > 25 * 1024 * 1024) { outputExceeded = true; child.kill('SIGKILL'); return; }
       if (target === 'stdout') stdout += chunk.toString('utf8'); else stderr += chunk.toString('utf8');
-      if (!scanCompleted && /Unlighthouse has finished scanning/i.test(`${stdout}\n${stderr}`)) {
-        scanCompleted = true;
-        child.kill('SIGTERM');
-      }
     };
     child.stdout.on('data', onData('stdout')); child.stderr.on('data', onData('stderr'));
-    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
     child.once('error', (error) => { clearTimeout(timer); reject(error); });
     child.once('close', (code, signal) => {
       clearTimeout(timer);
-      if (code === 0 || scanCompleted && signal === 'SIGTERM') resolveRun({ stdout, stderr });
+      if (timedOut) reject(new Error(`Unlighthouse timed out after ${timeoutMs}ms`));
+      else if (outputExceeded) reject(new Error('Unlighthouse output exceeded the 25 MiB capture limit'));
+      else if (code === 0) resolveRun({ stdout, stderr });
       else reject(new Error(`Unlighthouse ${signal ? `was killed by ${signal}` : `exited with code ${code ?? 'unknown'}`}`));
     });
   });
@@ -87,7 +84,6 @@ export async function runPerformanceAudit(options: PerformanceRunOptions): Promi
   const config = {
     site: origin.origin,
     scanner: { samples: 3, maxRoutes, perfConcurrency: concurrency === 1 ? 'serial' : concurrency },
-    chrome: { downloadFallbackCacheDir: join(cacheDir, 'chrome') },
   };
   const sampleCount = 3;
   const toolVersion = '0.20.0';
@@ -95,10 +91,12 @@ export async function runPerformanceAudit(options: PerformanceRunOptions): Promi
   await writeFile(configFile, `export default ${JSON.stringify(config)};\n`, { mode: 0o600, flag: 'wx' });
   let output: { stdout: string; stderr: string };
   try {
-    const binary = options.binary ?? process.env.UNLIGHTHOUSE_BIN ?? 'unlighthouse';
+    const binary = options.binary ?? process.env.UNLIGHTHOUSE_CI_BIN ?? 'unlighthouse-ci';
     const paths = urls.map((value) => new URL(value).pathname + new URL(value).search).join(',');
-    output = await run(binary, ['--config-file', configFile, '--site', origin.origin, '--urls', paths, '--output-path', rawDir, '--samples', String(sampleCount), `--${options.strategy}`, '--disable-sitemap', '--reporter', 'json'], options.outputDir, options.timeoutMs ?? 900_000);
-    await writeFile(join(rawDir, 'report.json'), output.stdout, { mode: 0o600 });
+    output = await run(binary, ['--config-file', configFile, '--site', origin.origin, '--urls', paths, '--output-path', rawDir, '--samples', String(sampleCount), `--${options.strategy}`, '--disable-sitemap', '--reporter', 'json'], options.outputDir, options.timeoutMs ?? 900_000, cacheDir);
+    const ciResult = join(rawDir, 'ci-result.json');
+    await access(ciResult).catch(() => { throw new Error('Unlighthouse CI reporter completed without writing ci-result.json'); });
+    await writeFile(join(rawDir, 'stdout.log'), output.stdout.slice(0, 2 * 1024 * 1024), { mode: 0o600 });
     await writeFile(join(rawDir, 'stderr.log'), output.stderr.slice(0, 2 * 1024 * 1024), { mode: 0o600 });
   } finally {
     await rm(configFile, { force: true });
