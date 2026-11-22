@@ -3,7 +3,7 @@ import { Command } from 'commander';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { stringify, parse } from 'yaml';
-import { siteConfigSchema } from './config/schema.js';
+import { siteConfigSchema, type SiteConfig } from './config/schema.js';
 import { discoverFromSitemaps } from './discovery/sitemap.js';
 import { parseUrlList } from './discovery/url-list.js';
 import { LocalRunStore } from './storage/local-run-store.js';
@@ -13,6 +13,7 @@ import { loadSiteConfig } from './config/sites.js';
 import { readFindings, runTechnicalAudit } from './technical/audit.js';
 import { renderCsvReport, renderJsonReport, renderMarkdownReport } from './technical/reports.js';
 import { compareLatestPerformance, runPerformanceAuditForSite } from './technical/performance-audit.js';
+import { runAuditWorkflow } from './workflow/runner.js';
 import { FileOAuthCredentialStore } from './search/credentials/file-store.js';
 import { createOAuthAuthorizationUrl, handleOAuthCallbackServer, getRevocationInstructions, exchangeAuthCode } from './search/credentials/oauth-flow.js';
 import { validatePropertyFormat, verifyPropertyAccess } from './search/credentials/property-validator.js';
@@ -178,14 +179,34 @@ cli.command('discover <file>').description('Discover pages from configured sitem
   }
 });
 cli.command('audit <siteId>')
-  .description('Run a bounded technical SEO audit')
-  .requiredOption('--type <type>', 'audit domain (technical)')
+  .description('Run an SEO audit (full end-to-end workflow or specific domain)')
+  .option('--type <type>', 'audit domain (technical, performance, or search)')
   .option('--url-list <path>', 'optional newline-delimited, same-origin URL list')
   .option('--strategy <strategy>', 'lab strategy (mobile or desktop)', 'mobile')
-  .action(async (siteId: string, options: { type: string; urlList?: string; strategy: string }) => {
-    if (!['technical', 'performance'].includes(options.type)) { console.error(`Unsupported audit type: ${options.type}`); process.exitCode = 2; return; }
+  .action(async (siteId: string, options: { type?: string; urlList?: string; strategy: string }) => {
     try {
       const site = await loadSiteConfig(siteId);
+
+      // If no type specified, run full orchestrated workflow
+      if (!options.type) {
+        const result = await runAuditWorkflow(site, undefined, options.urlList);
+        console.log(`Audit ${result.status}. Run: ${result.runId}. Path: ${result.runPath}`);
+        if (result.status !== 'complete') {
+          console.error(`Incomplete domains: ${result.incompleteDomains.join(', ')}`);
+          for (const [domain, err] of Object.entries(result.errors)) {
+            console.error(`  - ${domain}: ${err}`);
+          }
+          process.exitCode = 1;
+        }
+        return;
+      }
+
+      if (!['technical', 'performance', 'search'].includes(options.type)) {
+        console.error(`Unsupported audit type: ${options.type}`);
+        process.exitCode = 2;
+        return;
+      }
+
       if (options.type === 'performance') {
         if (options.strategy !== 'mobile' && options.strategy !== 'desktop') throw new Error('--strategy must be mobile or desktop');
         const result = await runPerformanceAuditForSite(site, options.strategy, options.urlList);
@@ -193,9 +214,27 @@ cli.command('audit <siteId>')
         if (result.status !== 'complete') { console.error('Performance audit is incomplete; this run cannot be used for comparison.'); process.exitCode = 1; }
         return;
       }
-      const result = await runTechnicalAudit(site, options.urlList);
-      console.log(`Audit ${result.status}. Run: ${result.runId}. Findings: ${result.findings.length}`);
-      if (result.status !== 'complete' && result.error) { console.error(result.error); process.exitCode = 1; }
+
+      if (options.type === 'technical') {
+        const result = await runTechnicalAudit(site, options.urlList);
+        console.log(`Audit ${result.status}. Run: ${result.runId}. Findings: ${result.findings.length}`);
+        if (result.status !== 'complete' && result.error) { console.error(result.error); process.exitCode = 1; }
+        return;
+      }
+
+      if (options.type === 'search') {
+        const searchConfig: SiteConfig = {
+          ...site,
+          audits: { technical: false, performance: false, searchPerformance: true },
+        };
+        const result = await runAuditWorkflow(searchConfig, undefined, options.urlList);
+        console.log(`Search audit ${result.status}. Run: ${result.runId}. Opportunities: ${result.opportunities.length}`);
+        if (result.status !== 'complete') {
+          console.error(`Incomplete domains: ${result.incompleteDomains.join(', ')}`);
+          process.exitCode = 1;
+        }
+        return;
+      }
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       process.exitCode = 1;

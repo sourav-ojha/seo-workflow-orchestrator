@@ -1,0 +1,334 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { SiteConfig } from '../config/schema.js';
+import { LocalRunStore, type RunStep } from '../storage/local-run-store.js';
+import { discoverFromSitemaps } from '../discovery/sitemap.js';
+import { parseUrlList } from '../discovery/url-list.js';
+import { applyUrlFilters } from '../discovery/filters.js';
+import { SiteOneAdapter } from '../technical/siteone-adapter.js';
+import { normalizeSiteOneReport, type TechnicalFinding } from '../technical/siteone-normalizer.js';
+import { reconcileFindings } from '../technical/findings.js';
+import { runPerformanceAudit } from '../technical/performance-adapter.js';
+import { normalizeLabReport, type LabMetricRecord } from '../technical/performance-normalizer.js';
+import { FileOAuthCredentialStore } from '../search/credentials/file-store.js';
+import { TokenManager } from '../search/credentials/token-manager.js';
+import { SearchConsoleAdapter } from '../search/adapter/gsc-adapter.js';
+import { normalizeSearchData } from '../search/normalizer/normalizer.js';
+import type { SearchMetricsSnapshot } from '../search/normalizer/types.js';
+import { detectOpportunities } from '../search/opportunities/rules.js';
+import type { Opportunity } from '../search/opportunities/types.js';
+import { redactTokens } from '../search/credentials/redact.js';
+
+export interface WorkflowCustomRunners {
+  discoveryFn?: (site: SiteConfig, urlListPath?: string) => Promise<string[]>;
+  technicalFn?: (site: SiteConfig, urls: string[], runPath: string) => Promise<{ status: 'complete' | 'partial'; findings: TechnicalFinding[] }>;
+  performanceFn?: (site: SiteConfig, urls: string[], runPath: string) => Promise<{ status: 'complete' | 'partial'; metrics: LabMetricRecord[] }>;
+  searchFn?: (site: SiteConfig, urls: string[], runPath: string) => Promise<{ status: 'complete' | 'partial'; snapshot: SearchMetricsSnapshot; opportunities: Opportunity[] }>;
+}
+
+export interface WorkflowResult {
+  runId: string;
+  status: 'complete' | 'partial' | 'failed';
+  runPath: string;
+  incompleteDomains: string[];
+  errors: Record<string, string>;
+  technicalFindings: TechnicalFinding[];
+  performanceRecords: LabMetricRecord[];
+  searchSnapshot?: SearchMetricsSnapshot;
+  opportunities: Opportunity[];
+}
+
+function formatDate(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+export async function runAuditWorkflow(
+  site: SiteConfig,
+  customRunners?: WorkflowCustomRunners,
+  urlListPath?: string
+): Promise<WorkflowResult> {
+  const store = new LocalRunStore(site.storage.path);
+  const run = await store.start(site.site.id);
+
+  const steps: RunStep[] = [];
+  const incompleteDomains: string[] = [];
+  const errors: Record<string, string> = {};
+
+  let technicalFindings: TechnicalFinding[] = [];
+  let performanceRecords: LabMetricRecord[] = [];
+  let searchSnapshot: SearchMetricsSnapshot | undefined;
+  let opportunities: Opportunity[] = [];
+
+  // Step 1: Discovery
+  let urls: string[] = [];
+  try {
+    if (customRunners?.discoveryFn) {
+      urls = await customRunners.discoveryFn(site, urlListPath);
+    } else {
+      const candidates = urlListPath
+        ? parseUrlList(await readFile(urlListPath, 'utf8'), site.site.domain, site.discovery.maxPages)
+        : site.discovery.sitemap.enabled
+          ? await discoverFromSitemaps(site.discovery.sitemap.urls, site.site.domain, site.discovery.maxPages, site.discovery.include, site.discovery.exclude)
+          : [];
+      urls = applyUrlFilters([...new Set(candidates.map((c) => c.url))], site.discovery.include, site.discovery.exclude).slice(0, site.discovery.maxPages);
+    }
+
+    if (!urls.length) {
+      throw new Error('Audit workflow discovered no in-scope URLs.');
+    }
+
+    await store.writeInventory(run, urls.map((u) => ({ url: u, sources: ['workflow'] })));
+    steps.push({ name: 'discover', status: 'complete', itemCount: urls.length });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    steps.push({ name: 'discover', status: 'failed', error: message });
+    incompleteDomains.push('discover');
+    errors.discover = message;
+    await store.finish(run, 'failed', steps);
+    return {
+      runId: run.manifest.runId,
+      status: 'failed',
+      runPath: run.path,
+      incompleteDomains,
+      errors,
+      technicalFindings: [],
+      performanceRecords: [],
+      opportunities: [],
+    };
+  }
+
+  // Step 2: Technical SEO
+  if (site.audits?.technical !== false && site.integrations?.siteone?.enabled !== false) {
+    try {
+      if (customRunners?.technicalFn) {
+        const res = await customRunners.technicalFn(site, urls, run.path);
+        technicalFindings = res.findings;
+        steps.push({ name: 'technical', status: res.status, itemCount: technicalFindings.length });
+        if (res.status === 'partial') incompleteDomains.push('technical');
+      } else {
+        const toolResult = await new SiteOneAdapter().run({
+          origin: site.site.domain,
+          urls,
+          outputDir: run.path,
+          maxVisitedUrls: Math.min(1000, Math.max(urls.length, site.discovery.maxPages * 20)),
+        });
+        const normalized = normalizeSiteOneReport(toolResult.report, site.site.domain, join('runs', run.manifest.runId, 'raw', 'siteone.json'));
+        technicalFindings = reconcileFindings([], normalized.findings, { auditedUrls: urls, completeSite: true });
+        steps.push({ name: 'technical', status: 'complete', itemCount: technicalFindings.length });
+      }
+      await store.writeArtifact(run, 'technical-findings.json', { schemaVersion: 1, findings: technicalFindings });
+      await store.writeFindings(site.site.id, technicalFindings);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      steps.push({ name: 'technical', status: 'failed', error: message });
+      incompleteDomains.push('technical');
+      errors.technical = message;
+    }
+  } else {
+    steps.push({ name: 'technical', status: 'skipped' });
+  }
+
+  // Step 3: Performance (Lab)
+  if (site.audits?.performance !== false && site.integrations?.unlighthouse?.enabled !== false) {
+    try {
+      if (customRunners?.performanceFn) {
+        const res = await customRunners.performanceFn(site, urls, run.path);
+        performanceRecords = res.metrics;
+        steps.push({ name: 'performance', status: res.status, itemCount: performanceRecords.length });
+        if (res.status === 'partial') incompleteDomains.push('performance');
+      } else {
+        const result = await runPerformanceAudit({
+          origin: site.site.domain,
+          urls,
+          outputDir: run.path,
+          strategy: 'mobile',
+          maxRoutes: site.discovery.maxPages,
+        });
+        const jsonFiles = result.artifacts.filter((f) => /(^|\/)lighthouse\.json$/.test(f));
+        if (jsonFiles.length) {
+          const rawReports = await Promise.all(jsonFiles.map(async (file) => JSON.parse(await readFile(join(result.rawDir, file), 'utf8')) as unknown));
+          const firstReport = rawReports[0] as Record<string, unknown>;
+          performanceRecords = normalizeLabReport(rawReports, 'mobile', { unlighthouse: result.toolVersion, lighthouse: typeof firstReport?.lighthouseVersion === 'string' ? firstReport.lighthouseVersion : null }, result.sampleCount, result.selectedSample);
+          steps.push({ name: 'performance', status: 'complete', itemCount: performanceRecords.length });
+        } else {
+          throw new Error('Unlighthouse produced no report artifacts');
+        }
+      }
+      await store.writeArtifact(run, 'performance.json', { schemaVersion: 1, strategy: 'mobile', metrics: performanceRecords });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      steps.push({ name: 'performance', status: 'failed', error: message });
+      incompleteDomains.push('performance');
+      errors.performance = message;
+    }
+  } else {
+    steps.push({ name: 'performance', status: 'skipped' });
+  }
+
+  // Step 4: Search Console & Deterministic Opportunities
+  if (site.audits?.searchPerformance !== false && site.integrations?.searchConsole?.enabled) {
+    try {
+      if (customRunners?.searchFn) {
+        const res = await customRunners.searchFn(site, urls, run.path);
+        searchSnapshot = res.snapshot;
+        opportunities = res.opportunities;
+        steps.push({ name: 'search', status: res.status, itemCount: opportunities.length });
+        if (res.status === 'partial') incompleteDomains.push('search');
+      } else {
+        const credStore = new FileOAuthCredentialStore(site.storage.path);
+        const clientId = process.env.GOOGLE_CLIENT_ID ?? '';
+        const clientSecret = process.env.GOOGLE_CLIENT_SECRET ?? '';
+        const tokenManager = new TokenManager(credStore, { clientId, clientSecret });
+        const accessToken = await tokenManager.getValidAccessToken(site.site.id);
+        const property = site.integrations.searchConsole.property ?? `sc-domain:${new URL(site.site.domain).hostname}`;
+
+        const now = new Date();
+        const endDate = formatDate(new Date(now.getTime() - 2 * 24 * 3600 * 1000)); // 2 days ago for final GSC data
+        const startDate = formatDate(new Date(now.getTime() - 30 * 24 * 3600 * 1000));
+        const priorEndDate = formatDate(new Date(now.getTime() - 31 * 24 * 3600 * 1000));
+        const priorStartDate = formatDate(new Date(now.getTime() - 59 * 24 * 3600 * 1000));
+
+        const adapter = new SearchConsoleAdapter();
+        const currentQueryRes = await adapter.query({
+          property,
+          accessToken,
+          startDate,
+          endDate,
+          dimensions: ['query'],
+          dataState: site.integrations.searchConsole.dataState ?? 'final',
+          outputDir: run.path,
+        });
+        const currentPageRes = await adapter.query({
+          property,
+          accessToken,
+          startDate,
+          endDate,
+          dimensions: ['page'],
+          dataState: site.integrations.searchConsole.dataState ?? 'final',
+          outputDir: run.path,
+        });
+        const currentPairRes = await adapter.query({
+          property,
+          accessToken,
+          startDate,
+          endDate,
+          dimensions: ['query', 'page'],
+          dataState: site.integrations.searchConsole.dataState ?? 'final',
+          outputDir: run.path,
+        });
+
+        const priorPageRes = await adapter.query({
+          property,
+          accessToken,
+          startDate: priorStartDate,
+          endDate: priorEndDate,
+          dimensions: ['page'],
+          dataState: 'final',
+          outputDir: run.path,
+        });
+
+        searchSnapshot = normalizeSearchData({
+          siteId: site.site.id,
+          property,
+          dateRange: { startDate, endDate },
+          dataState: site.integrations.searchConsole.dataState ?? 'final',
+          rawByQuery: currentQueryRes.rows,
+          rawByPage: currentPageRes.rows,
+          rawByQueryAndPage: currentPairRes.rows,
+          inventoryUrls: urls,
+        });
+
+        const priorSnapshot = normalizeSearchData({
+          siteId: site.site.id,
+          property,
+          dateRange: { startDate: priorStartDate, endDate: priorEndDate },
+          rawByPage: priorPageRes.rows,
+        });
+
+        opportunities = detectOpportunities(searchSnapshot, priorSnapshot);
+        steps.push({ name: 'search', status: 'complete', itemCount: opportunities.length });
+      }
+
+      if (searchSnapshot) {
+        await store.writeArtifact(run, 'search.json', searchSnapshot);
+      }
+      await store.writeArtifact(run, 'opportunities.json', opportunities);
+    } catch (err) {
+      const message = redactTokens(err instanceof Error ? err.message : String(err));
+      steps.push({ name: 'search', status: 'failed', error: message });
+      incompleteDomains.push('search');
+      errors.search = message;
+    }
+  } else {
+    steps.push({ name: 'search', status: 'skipped' });
+  }
+
+  // Step 5: Normalize
+  steps.push({ name: 'normalize', status: 'complete' });
+
+  // Step 6: Snapshot
+  const snapshotData = {
+    schemaVersion: 1,
+    siteId: site.site.id,
+    runId: run.manifest.runId,
+    timestamp: new Date().toISOString(),
+    status: incompleteDomains.length ? 'partial' : 'complete',
+    incompleteDomains,
+    technicalFindingCount: technicalFindings.length,
+    performanceRecordCount: performanceRecords.length,
+    searchOpportunitiesCount: opportunities.length,
+  };
+  await store.writeArtifact(run, 'snapshot.json', snapshotData);
+  steps.push({ name: 'snapshot', status: 'complete' });
+
+  // Step 7: Report
+  const reportLines: string[] = [
+    `# SEO Audit Executive Report: ${site.site.name} (${site.site.id})`,
+    '',
+    `**Run ID:** \`${run.manifest.runId}\`  `,
+    `**Status:** ${incompleteDomains.length ? '**PARTIAL**' : '**COMPLETE**'}  `,
+    `**URLs Audited:** ${urls.length}  `,
+    '',
+  ];
+
+  if (incompleteDomains.length) {
+    reportLines.push('## Incomplete Domains and Warnings');
+    for (const domain of incompleteDomains) {
+      reportLines.push(`- **Incomplete domain: ${domain}**: ${errors[domain] ?? 'Incomplete or unverified results'}`);
+    }
+    reportLines.push('');
+  }
+
+  reportLines.push(
+    '## Executive Summary',
+    `- Technical Findings: ${technicalFindings.length}`,
+    `- Performance Routes Analyzed: ${performanceRecords.length}`,
+    `- Search Opportunities Identified: ${opportunities.length}`,
+    ''
+  );
+
+  await store.writeArtifact(run, 'report.md', reportLines.join('\n'));
+  await store.writeArtifact(run, 'report.json', {
+    runId: run.manifest.runId,
+    status: snapshotData.status,
+    incompleteDomains,
+    errors,
+    summary: snapshotData,
+  });
+  steps.push({ name: 'report', status: 'complete' });
+
+  const finalStatus = incompleteDomains.length ? 'partial' : 'complete';
+  await store.finish(run, finalStatus, steps);
+
+  return {
+    runId: run.manifest.runId,
+    status: finalStatus,
+    runPath: run.path,
+    incompleteDomains,
+    errors,
+    technicalFindings,
+    performanceRecords,
+    searchSnapshot,
+    opportunities,
+  };
+}

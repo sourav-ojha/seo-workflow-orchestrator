@@ -1,0 +1,145 @@
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { runAuditWorkflow } from '../src/workflow/runner.js';
+import type { SiteConfig } from '../src/config/schema.js';
+
+const tempDirs: string[] = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+function createMockSite(root: string, overrides: Partial<SiteConfig> = {}): SiteConfig {
+  return {
+    version: 1,
+    site: { id: 'sizetune', name: 'SizeTune', domain: 'https://sizetune.com' },
+    discovery: {
+      sitemap: { enabled: false, urls: [] },
+      include: [],
+      exclude: [],
+      maxPages: 10,
+    },
+    integrations: {
+      siteone: { enabled: true },
+      unlighthouse: { enabled: true, strategy: ['mobile'] },
+      searchConsole: { enabled: true, property: 'sc-domain:sizetune.com', dataState: 'final' },
+    },
+    audits: {
+      technical: true,
+      performance: true,
+      searchPerformance: true,
+    },
+    storage: { type: 'local', path: root },
+    ...overrides,
+  };
+}
+
+describe('Audit Workflow Orchestration', () => {
+  it('executes sequential workflow: discover -> technical -> performance -> search -> normalize -> snapshot -> report', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'seo-workflow-'));
+    tempDirs.push(root);
+
+    const site = createMockSite(root);
+
+    // Provide mock implementations of step runners
+    const mockDiscovery = vi.fn().mockResolvedValue(['https://sizetune.com/']);
+    const mockTechnical = vi.fn().mockResolvedValue({
+      status: 'complete',
+      findings: [{ id: 'tech-1', ruleId: 'missing-meta', title: 'Missing Meta', severity: 'warning', status: 'new', rawEvidenceRef: 'siteone.json', evidence: {}, source: { tool: 'siteone', findingId: 'f1' } }],
+    });
+    const mockPerformance = vi.fn().mockResolvedValue({
+      status: 'complete',
+      metrics: [{ url: 'https://sizetune.com/', scores: { performance: 0.95 }, metrics: {} }],
+    });
+    const mockSearch = vi.fn().mockResolvedValue({
+      status: 'complete',
+      snapshot: { schemaVersion: 1, siteId: 'sizetune', byQuery: [], byPage: [], totals: { clicks: 10, impressions: 100, ctr: 0.1, averagePosition: 5.0 } },
+      opportunities: [{ id: 'opp-1', ruleId: 'striking-distance', title: 'Striking distance', target: { query: 'kw' } }],
+    });
+
+    const result = await runAuditWorkflow(site, {
+      discoveryFn: mockDiscovery,
+      technicalFn: mockTechnical,
+      performanceFn: mockPerformance,
+      searchFn: mockSearch,
+    });
+
+    expect(result.status).toBe('complete');
+    expect(result.runId).toBeDefined();
+
+    // Verify manifest steps
+    const manifestPath = join(result.runPath, 'manifest.json');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+    expect(manifest.status).toBe('complete');
+    const stepNames = manifest.steps.map((s: { name: string }) => s.name);
+    expect(stepNames).toEqual(['discover', 'technical', 'performance', 'search', 'normalize', 'snapshot', 'report']);
+    expect(manifest.steps.every((s: { status: string }) => s.status === 'complete')).toBe(true);
+
+    // Verify persisted artifacts
+    const inventory = JSON.parse(await readFile(join(result.runPath, 'inventory.json'), 'utf8'));
+    expect(inventory).toHaveLength(1);
+
+    const techFindings = JSON.parse(await readFile(join(result.runPath, 'technical-findings.json'), 'utf8'));
+    expect(techFindings.findings).toHaveLength(1);
+
+    const perfArtifact = JSON.parse(await readFile(join(result.runPath, 'performance.json'), 'utf8'));
+    expect(perfArtifact.metrics).toHaveLength(1);
+
+    const searchArtifact = JSON.parse(await readFile(join(result.runPath, 'search.json'), 'utf8'));
+    expect(searchArtifact.totals.clicks).toBe(10);
+
+    const oppArtifact = JSON.parse(await readFile(join(result.runPath, 'opportunities.json'), 'utf8'));
+    expect(oppArtifact).toHaveLength(1);
+  });
+
+  it('handles optional integration failure: preserves completed results, marks manifest partial, and names incomplete domain', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'seo-workflow-'));
+    tempDirs.push(root);
+
+    const site = createMockSite(root);
+
+    const mockDiscovery = vi.fn().mockResolvedValue(['https://sizetune.com/']);
+    const mockTechnical = vi.fn().mockResolvedValue({
+      status: 'complete',
+      findings: [{ id: 'tech-1', ruleId: 'missing-meta', title: 'Missing Meta', severity: 'warning', status: 'new', rawEvidenceRef: 'siteone.json', evidence: {}, source: { tool: 'siteone', findingId: 'f1' } }],
+    });
+    const mockPerformance = vi.fn().mockResolvedValue({
+      status: 'complete',
+      metrics: [{ url: 'https://sizetune.com/', scores: { performance: 0.95 }, metrics: {} }],
+    });
+    // Search Console integration fails with auth error
+    const mockSearch = vi.fn().mockRejectedValue(new Error('Google Search Console authentication missing or expired'));
+
+    const result = await runAuditWorkflow(site, {
+      discoveryFn: mockDiscovery,
+      technicalFn: mockTechnical,
+      performanceFn: mockPerformance,
+      searchFn: mockSearch,
+    });
+
+    // 1. Workflow result status must be partial
+    expect(result.status).toBe('partial');
+    expect(result.incompleteDomains).toContain('search');
+
+    // 2. Completed results and reports must persist
+    const manifest = JSON.parse(await readFile(join(result.runPath, 'manifest.json'), 'utf8'));
+    expect(manifest.status).toBe('partial');
+
+    const searchStep = manifest.steps.find((s: { name: string }) => s.name === 'search');
+    expect(searchStep?.status).toBe('failed');
+    expect(searchStep?.error).toContain('authentication missing or expired');
+
+    // Technical and performance artifacts were completed and must be preserved
+    const techFindings = JSON.parse(await readFile(join(result.runPath, 'technical-findings.json'), 'utf8'));
+    expect(techFindings.findings).toHaveLength(1);
+
+    const perfArtifact = JSON.parse(await readFile(join(result.runPath, 'performance.json'), 'utf8'));
+    expect(perfArtifact.metrics).toHaveLength(1);
+
+    // Consolidated reports must exist and explicitly name the incomplete domain
+    const reportMd = await readFile(join(result.runPath, 'report.md'), 'utf8');
+    expect(reportMd).toContain('Incomplete domain: search');
+  });
+});
