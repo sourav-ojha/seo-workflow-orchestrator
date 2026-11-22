@@ -146,4 +146,35 @@ describe('CLI site commands', () => {
     const failedManifest = JSON.parse(await readFile(join(result.cwd, '.seo-data', 'failed', 'runs', failedRun, 'manifest.json'), 'utf8'));
     expect(failedManifest).toMatchObject({ status: 'failed', steps: [{ name: 'discover', status: 'complete' }, { name: 'technical', status: 'failed' }] });
   });
+
+  it('runs, persists, and compares bounded lab performance audits through the CLI', async () => {
+    const result = await runInTemp();
+    await mkdir(join(result.cwd, 'sites'));
+    await writeFile(join(result.cwd, 'sites', 'example.yaml'), stringify({
+      version: 1,
+      site: { id: 'example', name: 'Example', domain: 'https://example.test/' },
+      discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 1 },
+      storage: { type: 'local', path: '.seo-data' },
+    }));
+    const urlList = join(result.cwd, 'urls.txt'); await writeFile(urlList, 'https://example.test/\n');
+    const binary = join(result.cwd, 'fake-unlighthouse-ci.mjs');
+    await writeFile(binary, `#!/usr/bin/env node\nimport fs from 'node:fs'; import path from 'node:path'; const a=process.argv.slice(2); const out=a[a.indexOf('--output-path')+1]; const site=a[a.indexOf('--site')+1]; const route=a[a.indexOf('--urls')+1].split(',')[0]; const dir=path.join(out,new URL(site).host,'run','reports'); fs.mkdirSync(dir,{recursive:true}); fs.writeFileSync(path.join(out,'ci-result.json'),JSON.stringify([{path:route,performance:0.9}])); fs.writeFileSync(path.join(dir,'lighthouse.json'),JSON.stringify({requestedUrl:new URL(route,site).href,lighthouseVersion:'13.6.0',categories:{performance:{score:0.9}},audits:{'largest-contentful-paint':{numericValue:1200}}}));\n`);
+    await chmod(binary, 0o700);
+    const env = { ...process.env, UNLIGHTHOUSE_CI_BIN: binary };
+    const first = spawnSync(process.execPath, [tsxPath, cliPath, 'audit', 'example', '--type', 'performance', '--strategy', 'mobile', '--url-list', urlList], { cwd: result.cwd, encoding: 'utf8', env });
+    expect(first.status).toBe(0);
+    expect(first.stdout).toContain('Performance audit complete');
+    const runDirs = join(result.cwd, '.seo-data', 'example', 'runs');
+    const firstId = (await readdir(runDirs)).sort().at(-1)!;
+    const firstPath = join(runDirs, firstId);
+    expect(JSON.parse(await readFile(join(firstPath, 'manifest.json'), 'utf8')).status).toBe('complete');
+    expect(JSON.parse(await readFile(join(firstPath, 'performance.json'), 'utf8'))).toMatchObject({ status: 'complete', strategy: 'mobile', metrics: expect.arrayContaining([expect.objectContaining({ dataKind: 'lab' })]) });
+    expect(await readFile(join(firstPath, 'performance.md'), 'utf8')).toContain('Data kind: lab');
+    expect(await readFile(join(firstPath, 'inventory.json'), 'utf8')).toContain('https://example.test/');
+    const second = spawnSync(process.execPath, [tsxPath, cliPath, 'audit', 'example', '--type', 'performance', '--strategy', 'mobile', '--url-list', urlList], { cwd: result.cwd, encoding: 'utf8', env });
+    expect(second.status).toBe(0);
+    const compare = spawnSync(process.execPath, [tsxPath, cliPath, 'compare', 'example'], { cwd: result.cwd, encoding: 'utf8', env });
+    expect(compare.status).toBe(0);
+    expect(JSON.parse(compare.stdout)).toMatchObject({ dataKind: 'lab', comparable: true, strategy: 'mobile' });
+  });
 });

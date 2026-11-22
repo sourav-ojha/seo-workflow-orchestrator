@@ -9,7 +9,7 @@
   "packageManager": "pnpm@11.17.0",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "vitest run",
+    "test": "vitest run tests",
     "seo": "tsx src/cli.ts"
   },
   "dependencies": {

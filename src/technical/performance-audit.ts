@@ -42,7 +42,19 @@ export async function compareLatestPerformance(site: SiteConfig) {
   const root = resolve(site.storage.path, site.site.id, 'runs');
   const dirs = (await readdir(root, { withFileTypes: true }).catch(() => [])).filter((d) => d.isDirectory()).map((d) => d.name).sort().reverse();
   const snapshots: PerformanceSnapshot[] = [];
-  for (const dir of dirs) { try { snapshots.push(JSON.parse(await readFile(join(root, dir, 'performance.json'), 'utf8')) as PerformanceSnapshot); } catch {} if (snapshots.length === 2) break; }
-  if (snapshots.length < 2) throw new Error('At least two performance runs are required for comparison.');
-  return comparePerformanceRuns(snapshots[1]!, snapshots[0]!);
+  for (const dir of dirs) {
+    try {
+      const snapshot = JSON.parse(await readFile(join(root, dir, 'performance.json'), 'utf8')) as PerformanceSnapshot;
+      if (snapshot.schemaVersion === 1 && snapshot.status === 'complete' && (snapshot.strategy === 'mobile' || snapshot.strategy === 'desktop')) snapshots.push(snapshot);
+    } catch {}
+  }
+  for (let newest = 0; newest < snapshots.length; newest++) {
+    for (let previous = newest + 1; previous < snapshots.length; previous++) {
+      const a = snapshots[newest]!; const b = snapshots[previous]!;
+      if (a.strategy !== b.strategy || a.configFingerprint !== b.configFingerprint) continue;
+      const comparison = comparePerformanceRuns(b, a);
+      if (comparison.comparable) return comparison;
+    }
+  }
+  throw new Error('No two complete performance runs with matching strategy, configuration, and overlapping routes are available to compare.');
 }
