@@ -7,6 +7,7 @@ import { FileOAuthCredentialStore } from '../src/search/credentials/file-store.j
 import {
   createOAuthAuthorizationUrl,
   processOAuthCallback,
+  handleOAuthCallbackServer,
   getRevocationInstructions,
 } from '../src/search/credentials/oauth-flow.js';
 import { TokenManager } from '../src/search/credentials/token-manager.js';
@@ -132,6 +133,14 @@ describe('Search Console OAuth & Credentials', () => {
     it('includes revocation instructions referencing Google Account permissions', () => {
       const instructions = getRevocationInstructions();
       expect(instructions).toContain('https://myaccount.google.com/permissions');
+    });
+
+    it('rejects with timeout error when authorization callback times out', async () => {
+      const serverHandle = handleOAuthCallbackServer({
+        expectedState: 'test-timeout-state',
+        timeoutMs: 50,
+      });
+      await expect(serverHandle.result).rejects.toThrow(/timed out/i);
     });
   });
 
