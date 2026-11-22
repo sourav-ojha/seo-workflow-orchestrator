@@ -136,4 +136,30 @@ describe('CLI seo opportunities command', () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('No search opportunities found for site sizetune');
   });
+
+  it('exits with code 2 and reports error when unsupported format is requested', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'seo-opps-cli-'));
+    workdirs.push(cwd);
+
+    await mkdir(join(cwd, 'sites'), { recursive: true });
+    await writeFile(
+      join(cwd, 'sites/sizetune.yaml'),
+      stringify({
+        version: 1,
+        site: { id: 'sizetune', name: 'SizeTune', domain: 'https://sizetune.com' },
+        discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 10 },
+        storage: { type: 'local', path: '.seo-data' },
+      })
+    );
+
+    const runId = '2026-11-22T10-00-00-000Z-12345678';
+    const runDir = join(cwd, '.seo-data/sizetune/runs', runId);
+    await mkdir(runDir, { recursive: true });
+    await writeFile(join(runDir, 'manifest.json'), JSON.stringify({ runId, siteId: 'sizetune', status: 'complete', steps: [] }));
+    await writeFile(join(runDir, 'opportunities.json'), JSON.stringify([{ id: 'opp_1', title: 'Opp', confidence: 'medium', target: {}, suggestedAction: 'act', explanation: 'exp' }]));
+
+    const result = await runCliInDir(cwd, 'opportunities', 'sizetune', '--format', 'xml');
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain('Unsupported report format: xml');
+  });
 });

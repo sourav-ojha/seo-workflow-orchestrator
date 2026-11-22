@@ -279,7 +279,7 @@ cli.command('opportunities <siteId>')
         console.log(JSON.stringify(opps, null, 2));
       } else if (fmt === 'csv') {
         process.stdout.write(renderOpportunitiesCsvReport(opps));
-      } else {
+      } else if (fmt === 'table' || fmt === 'text') {
         console.log(`Search Opportunities for ${site.site.name} (${opps.length} found):\n`);
         for (const opp of opps) {
           const target = opp.target.query ? `Query: '${opp.target.query}'` : opp.target.page ? `Page: ${opp.target.page}` : opp.target.pages ? `Pages: ${opp.target.pages.join(', ')}` : 'Site';
@@ -288,6 +288,10 @@ cli.command('opportunities <siteId>')
           console.log(`  Explanation: ${opp.explanation}`);
           console.log(`  Action: ${opp.suggestedAction}\n`);
         }
+      } else {
+        console.error(`Unsupported report format: ${options.format}`);
+        process.exitCode = 2;
+        return;
       }
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));

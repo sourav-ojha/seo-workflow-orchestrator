@@ -118,6 +118,8 @@ describe('Consolidated Reports', () => {
     expect(parsed.summary.technicalFindingsCount).toBe(1);
     expect(parsed.summary.opportunitiesCount).toBe(1);
     expect(parsed.actionPlan).toHaveLength(2); // 1 technical + 1 search opportunity
+    expect(parsed.actionPlan[0].priority).toBe('medium'); // warning severity maps to medium
+    expect(parsed.actionPlan[1].priority).toBe('high'); // high confidence maps to high
   });
 
   it('renders CSV export of opportunities with all required columns', () => {

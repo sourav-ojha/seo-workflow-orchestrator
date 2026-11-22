@@ -160,14 +160,14 @@ export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): 
     recommendedAction: string;
   }> = [];
 
-  // Add critical/warning technical findings
+  // Add critical/warning/info technical findings
   for (const f of data.technicalFindings) {
     if (f.status === 'resolved') continue;
     actionItems.push({
-      priority: f.severity === 'critical' ? 'high' : 'medium',
+      priority: f.severity === 'critical' ? 'high' : f.severity === 'warning' ? 'medium' : 'low',
       category: 'Technical',
       item: f.title,
-      impact: f.severity === 'critical' ? 'High' : 'Medium',
+      impact: f.severity === 'critical' ? 'High' : f.severity === 'warning' ? 'Medium' : 'Low',
       effort: 'Low',
       target: f.url ?? 'Site-wide',
       recommendedAction: `Resolve technical issue (${f.ruleId}): inspect raw evidence ${f.rawEvidenceRef}.`,
@@ -184,10 +184,10 @@ export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): 
           ? `Pages: ${opp.target.pages.join(', ')}`
           : 'Site';
     actionItems.push({
-      priority: opp.confidence === 'high' ? 'high' : 'medium',
+      priority: opp.confidence === 'high' ? 'high' : opp.confidence === 'medium' ? 'medium' : 'low',
       category: 'Search',
       item: opp.title,
-      impact: opp.confidence === 'high' ? 'High' : 'Medium',
+      impact: opp.confidence === 'high' ? 'High' : opp.confidence === 'medium' ? 'Medium' : 'Low',
       effort: 'Medium',
       target,
       recommendedAction: opp.suggestedAction,
