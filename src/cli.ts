@@ -13,7 +13,7 @@ import { loadSiteConfig } from './config/sites.js';
 import { readFindings, runTechnicalAudit } from './technical/audit.js';
 import { renderCsvReport, renderJsonReport, renderMarkdownReport } from './technical/reports.js';
 import { compareLatestPerformance, runPerformanceAuditForSite } from './technical/performance-audit.js';
-import { runAuditWorkflow } from './workflow/runner.js';
+import { runAuditWorkflow, type WorkflowReporter } from './workflow/runner.js';
 import { renderOpportunitiesCsvReport } from './reporting/consolidated-reports.js';
 import type { Opportunity } from './search/opportunities/types.js';
 import { FileOAuthCredentialStore } from './search/credentials/file-store.js';
@@ -191,16 +191,35 @@ cli.command('discover <file>').description('Discover pages from configured sitem
 });
 cli.command('audit <siteId>')
   .description('Run an SEO audit (full end-to-end workflow or specific domain)')
+  .option('-v, --verbose', 'enable verbose real-time streaming logs from tools')
   .option('--type <type>', 'audit domain (technical, performance, or search)')
   .option('--url-list <path>', 'optional newline-delimited, same-origin URL list')
   .option('--strategy <strategy>', 'lab strategy (mobile or desktop)', 'mobile')
-  .action(async (siteId: string, options: { type?: string; urlList?: string; strategy: string }) => {
+  .action(async (siteId: string, options: { type?: string; urlList?: string; strategy: string; verbose?: boolean }) => {
     try {
       const site = await loadSiteConfig(siteId);
 
+      const reporter: WorkflowReporter = {
+        onProgress: (_step, message) => {
+          console.log(message);
+        },
+        onLog: (source, chunk) => {
+          if (!options.verbose) return;
+          try {
+            const lines = chunk.split(/\r?\n/);
+            for (let i = 0; i < lines.length; i++) {
+              if (i === lines.length - 1 && lines[i] === '') continue;
+              process.stdout.write(`[${source}] ${lines[i]}\n`);
+            }
+          } catch {
+            // safe error isolation: ignore stream write errors
+          }
+        },
+      };
+
       // If no type specified, run full orchestrated workflow
       if (!options.type) {
-        const result = await runAuditWorkflow(site, undefined, options.urlList);
+        const result = await runAuditWorkflow(site, undefined, options.urlList, reporter);
         console.log(`Audit ${result.status}. Run: ${result.runId}. Path: ${result.runPath}`);
         if (result.status !== 'complete') {
           console.error(`Incomplete domains: ${result.incompleteDomains.join(', ')}`);
@@ -238,7 +257,7 @@ cli.command('audit <siteId>')
           ...site,
           audits: { technical: false, performance: false, searchPerformance: true },
         };
-        const result = await runAuditWorkflow(searchConfig, undefined, options.urlList);
+        const result = await runAuditWorkflow(searchConfig, undefined, options.urlList, reporter);
         console.log(`Search audit ${result.status}. Run: ${result.runId}. Opportunities: ${result.opportunities.length}`);
         if (result.status !== 'complete') {
           console.error(`Incomplete domains: ${result.incompleteDomains.join(', ')}`);
