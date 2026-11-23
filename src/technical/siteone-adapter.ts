@@ -15,6 +15,7 @@ export interface SiteOneRunOptions {
   maxVisitedUrls?: number;
   timeoutMs?: number;
   requestTimeoutSeconds?: number;
+  onLog?: (chunk: string) => void;
 }
 export interface SiteOneRunResult { version: string; report: SiteOneReport; rawReportPath: string }
 
@@ -32,7 +33,7 @@ export function redactToolOutput(value: string): string {
     .replace(/((?:api[_-]?key|access[_-]?token|password)\s*[=:]\s*)[^\s,;"']+/gi, '$1[REDACTED]');
 }
 
-async function runProcess(command: string, args: string[], timeoutMs: number, cap: number): Promise<{ stdout: string; stderr: string; code: number; timedOut: boolean; outputExceeded: boolean }> {
+async function runProcess(command: string, args: string[], timeoutMs: number, cap: number, onLog?: (chunk: string) => void): Promise<{ stdout: string; stderr: string; code: number; timedOut: boolean; outputExceeded: boolean }> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
@@ -49,14 +50,18 @@ async function runProcess(command: string, args: string[], timeoutMs: number, ca
       reject(error);
     };
     child.stdout.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      onLog?.(redactToolOutput(text));
       bytes += chunk.length;
       if (bytes > cap) { outputExceeded = true; child.kill('SIGKILL'); return; }
-      stdout += chunk.toString('utf8');
+      stdout += text;
     });
     child.stderr.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      onLog?.(redactToolOutput(text));
       bytes += chunk.length;
       if (bytes > cap) { outputExceeded = true; child.kill('SIGKILL'); return; }
-      stderr += chunk.toString('utf8');
+      stderr += text;
     });
     child.once('error', (error) => fail(error));
     child.once('close', (code) => {
@@ -120,7 +125,7 @@ export async function runSiteOne(options: SiteOneRunOptions): Promise<SiteOneRun
     `--output-json-file=${rawReportPath}`,
   ];
   try {
-    const result = await runProcess(binary, args, timeoutMs, OUTPUT_LIMIT);
+    const result = await runProcess(binary, args, timeoutMs, OUTPUT_LIMIT, options.onLog);
     await writeFile(stdoutPath, redactToolOutput(result.stdout.slice(0, LOG_LIMIT)), { mode: 0o600 });
     await writeFile(stderrPath, redactToolOutput(result.stderr.slice(0, LOG_LIMIT)), { mode: 0o600 });
     if (result.timedOut) throw new Error(`SiteOne timed out after ${timeoutMs}ms`);

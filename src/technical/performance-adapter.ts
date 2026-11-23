@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdir, readdir, writeFile, rm, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
+import { redactToolOutput } from './siteone-adapter.js';
 
 export interface PerformanceRunOptions {
   origin: string;
@@ -13,6 +14,7 @@ export interface PerformanceRunOptions {
   maxRoutes?: number;
   concurrency?: number;
   timeoutMs?: number;
+  onLog?: (chunk: string) => void;
 }
 
 export interface PerformanceRunResult {
@@ -34,14 +36,16 @@ async function listFiles(dir: string, prefix = ''): Promise<string[]> {
   return nested.flat();
 }
 
-function run(command: string, args: string[], cwd: string, timeoutMs: number, cacheDir: string): Promise<{ stdout: string; stderr: string }> {
+function run(command: string, args: string[], cwd: string, timeoutMs: number, cacheDir: string, onLog?: (chunk: string) => void): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolveRun, reject) => {
     const child = spawn(command, args, { cwd, shell: false, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, UNLIGHTHOUSE_RUNTIME_CACHE: cacheDir } });
     let stdout = ''; let stderr = ''; let byteCount = 0; let timedOut = false; let outputExceeded = false;
     const onData = (target: 'stdout' | 'stderr') => (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      onLog?.(redactToolOutput(text));
       byteCount += chunk.length;
       if (byteCount > 25 * 1024 * 1024) { outputExceeded = true; child.kill('SIGKILL'); return; }
-      if (target === 'stdout') stdout += chunk.toString('utf8'); else stderr += chunk.toString('utf8');
+      if (target === 'stdout') stdout += text; else stderr += text;
     };
     child.stdout.on('data', onData('stdout')); child.stderr.on('data', onData('stderr'));
     const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
@@ -93,7 +97,7 @@ export async function runPerformanceAudit(options: PerformanceRunOptions): Promi
   try {
     const binary = options.binary ?? process.env.UNLIGHTHOUSE_CI_BIN ?? 'unlighthouse-ci';
     const paths = urls.map((value) => new URL(value).pathname + new URL(value).search).join(',');
-    output = await run(binary, ['--config-file', configFile, '--site', origin.origin, '--urls', paths, '--output-path', rawDir, '--samples', String(sampleCount), `--${options.strategy}`, '--disable-sitemap', '--reporter', 'json'], options.outputDir, options.timeoutMs ?? 900_000, cacheDir);
+    output = await run(binary, ['--config-file', configFile, '--site', origin.origin, '--urls', paths, '--output-path', rawDir, '--samples', String(sampleCount), `--${options.strategy}`, '--disable-sitemap', '--reporter', 'json'], options.outputDir, options.timeoutMs ?? 900_000, cacheDir, options.onLog);
     const ciResult = join(rawDir, 'ci-result.json');
     await access(ciResult).catch(() => { throw new Error('Unlighthouse CI reporter completed without writing ci-result.json'); });
     await writeFile(join(rawDir, 'stdout.log'), output.stdout.slice(0, 2 * 1024 * 1024), { mode: 0o600 });

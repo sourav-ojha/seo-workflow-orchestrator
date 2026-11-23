@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runAuditWorkflow, type WorkflowReporter } from '../src/workflow/runner.js';
+import { SiteOneAdapter } from '../src/technical/siteone-adapter.js';
+import * as perfAdapter from '../src/technical/performance-adapter.js';
 import type { SiteConfig } from '../src/config/schema.js';
 
 const tempDirs: string[] = [];
@@ -247,5 +249,61 @@ describe('Audit Workflow Orchestration', () => {
     expect(result.status).toBe('partial');
     expect(events.some((e) => e.startsWith('technical:Skipping'))).toBe(true);
     expect(events.some((e) => e.includes('Unlighthouse audit failed'))).toBe(true);
+  });
+
+  it('wires onLog callback to reporter from default tool adapters', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'seo-workflow-'));
+    tempDirs.push(root);
+
+    const site = createMockSite(root, {
+      audits: { technical: true, performance: true, searchPerformance: false },
+    });
+
+    const mockDiscovery = vi.fn().mockResolvedValue(['https://sizetune.com/']);
+    vi.spyOn(SiteOneAdapter.prototype, 'run').mockImplementation(async (options) => {
+      options.onLog?.('crawling url...');
+      return {
+        version: '9.1.0',
+        report: { crawler: {}, results: [], summary: { items: [] }, tables: {} },
+        rawReportPath: join(options.outputDir, 'raw', 'siteone.json'),
+      };
+    });
+
+    vi.spyOn(perfAdapter, 'runPerformanceAudit').mockImplementation(async (options) => {
+      options.onLog?.('auditing performance route...');
+      const rawDir = join(options.outputDir, 'raw', 'unlighthouse');
+      await (await import('node:fs/promises')).mkdir(rawDir, { recursive: true });
+      await (await import('node:fs/promises')).writeFile(join(rawDir, 'lighthouse.json'), JSON.stringify({ lighthouseVersion: '12.0.0', requestedUrl: options.urls[0], categories: {} }));
+      return {
+        strategy: 'mobile',
+        requestedUrls: options.urls,
+        sampleCount: 1,
+        selectedSample: 'single',
+        toolVersion: '0.20.0',
+        configFingerprint: 'mock-fingerprint',
+        rawDir,
+        artifacts: ['lighthouse.json'],
+      };
+    });
+
+    const logs: { source: string; chunk: string }[] = [];
+    const reporter: WorkflowReporter = {
+      onLog: (source, chunk) => logs.push({ source, chunk }),
+    };
+
+    const result = await runAuditWorkflow(
+      site,
+      {
+        discoveryFn: mockDiscovery,
+      },
+      undefined,
+      reporter
+    );
+
+    expect(result.status).toBe('complete');
+    expect(logs).toEqual([
+      { source: 'siteone', chunk: 'crawling url...' },
+      { source: 'unlighthouse', chunk: 'auditing performance route...' },
+    ]);
   });
 });

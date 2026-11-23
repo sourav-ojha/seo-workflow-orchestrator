@@ -128,6 +128,7 @@ export async function runAuditWorkflow(
           urls,
           outputDir: run.path,
           maxVisitedUrls: Math.min(1000, Math.max(urls.length, site.discovery.maxPages * 20)),
+          onLog: reporter?.onLog ? (chunk) => reporter.onLog!('siteone', chunk) : undefined,
         });
         const normalized = normalizeSiteOneReport(toolResult.report, site.site.domain, join('runs', run.manifest.runId, 'raw', 'siteone.json'));
         const previous = await readFindings(site);
@@ -172,6 +173,7 @@ export async function runAuditWorkflow(
           outputDir: run.path,
           strategy: perfStrategy,
           maxRoutes: site.discovery.maxPages,
+          onLog: reporter?.onLog ? (chunk) => reporter.onLog!('unlighthouse', chunk) : undefined,
         });
         perfConfigFingerprint = result.configFingerprint;
         const jsonFiles = result.artifacts.filter((f) => /(^|\/)lighthouse\.json$/.test(f));

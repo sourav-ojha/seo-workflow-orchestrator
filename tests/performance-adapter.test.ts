@@ -42,4 +42,34 @@ describe('Unlighthouse adapter', () => {
     const failing = await fakeCli(root, 'process.exit(7);');
     await expect(runPerformanceAudit({ origin: 'https://example.test', urls: ['https://example.test/'], outputDir: root, strategy: 'mobile', binary: failing, cacheDir })).rejects.toThrow(/exited with code 7/);
   });
+
+  it('streams stdout and stderr output chunks to onLog with sensitive tokens redacted', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'unlighthouse-adapter-'));
+    const cacheDir = join(root, 'cache'); await mkdir(cacheDir, { mode: 0o700 });
+    const binary = await fakeCli(root, `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      const args = process.argv.slice(2);
+      const out = args[args.indexOf('--output-path') + 1];
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'ci-result.json'), '[]');
+      console.log('scanning route /a with --password=my-secret-pw');
+      console.error('diagnostic: access_token=tok-789 on stderr');
+    `);
+    const logs: string[] = [];
+    await runPerformanceAudit({
+      origin: 'https://example.test',
+      urls: ['https://example.test/a'],
+      outputDir: root,
+      strategy: 'desktop',
+      binary,
+      cacheDir,
+      onLog: (chunk) => logs.push(chunk),
+    });
+    const combinedLogs = logs.join('');
+    expect(combinedLogs).toContain('scanning route /a with --password=[REDACTED]');
+    expect(combinedLogs).not.toContain('my-secret-pw');
+    expect(combinedLogs).toContain('diagnostic: access_token=[REDACTED] on stderr');
+    expect(combinedLogs).not.toContain('tok-789');
+  });
 });

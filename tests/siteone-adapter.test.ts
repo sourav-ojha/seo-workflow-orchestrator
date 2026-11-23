@@ -88,4 +88,30 @@ describe('SiteOne adapter', () => {
     const malformed = await setup(`if (process.argv.includes('--version')) console.log('SiteOne 9.1'); else { const out = process.argv.find((x) => x.startsWith('--output-json-file=')).split('=')[1]; require('fs').writeFileSync(out, '{bad'); }`);
     await expect(runSiteOne({ binary: malformed.bin, origin: 'https://example.test', urls: ['https://example.test/'], outputDir: join(malformed.root, 'run') })).rejects.toThrow(/malformed JSON/);
   });
+
+  it('streams stdout and stderr output chunks to onLog with sensitive tokens redacted', async () => {
+    const { root, bin } = await setup(`
+      if (process.argv.includes('--version')) { console.log('SiteOne 9.1'); process.exit(0); }
+      const output = process.argv.find((arg) => arg.startsWith('--output-json-file=')).split('=')[1];
+      const list = process.argv.find((arg) => arg.startsWith('--url-list=')).split('=')[1];
+      const urls = require('fs').readFileSync(list, 'utf8').trim().split('\\n');
+      require('fs').writeFileSync(output, JSON.stringify({ crawler: { version: '9.1' }, results: urls.map((url) => ({ url, status: '200' })), summary: { items: [] }, tables: {} }));
+      console.log('crawling: page 1 with --token=secret-token-123');
+      console.error('warning: api_key=secret-key-456 on stderr');
+    `);
+    const logs: string[] = [];
+    const result = await runSiteOne({
+      binary: bin,
+      origin: 'https://example.test',
+      urls: ['https://example.test/'],
+      outputDir: join(root, 'run'),
+      onLog: (chunk) => logs.push(chunk),
+    });
+    expect(result.version).toContain('9.1');
+    const combinedLogs = logs.join('');
+    expect(combinedLogs).toContain('crawling: page 1 with --token=[REDACTED]');
+    expect(combinedLogs).not.toContain('secret-token-123');
+    expect(combinedLogs).toContain('warning: api_key=[REDACTED] on stderr');
+    expect(combinedLogs).not.toContain('secret-key-456');
+  });
 });
