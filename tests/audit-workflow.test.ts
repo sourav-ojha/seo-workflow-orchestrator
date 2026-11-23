@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { runAuditWorkflow } from '../src/workflow/runner.js';
+import { runAuditWorkflow, type WorkflowReporter } from '../src/workflow/runner.js';
 import type { SiteConfig } from '../src/config/schema.js';
 
 const tempDirs: string[] = [];
@@ -149,5 +149,103 @@ describe('Audit Workflow Orchestration', () => {
     // Consolidated reports must exist and explicitly name the incomplete domain
     const reportMd = await readFile(join(result.runPath, 'report.md'), 'utf8');
     expect(reportMd).toContain('Incomplete domain: search');
+  });
+
+  it('emits stage progress events through the reporter', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'seo-workflow-'));
+    tempDirs.push(root);
+
+    const site = createMockSite(root);
+
+    const mockDiscovery = vi.fn().mockResolvedValue(['https://sizetune.com/']);
+    const mockTechnical = vi.fn().mockResolvedValue({
+      status: 'complete',
+      findings: [{ id: 'tech-1', ruleId: 'missing-meta', title: 'Missing Meta', severity: 'warning', status: 'new', rawEvidenceRef: 'siteone.json', evidence: {}, source: { tool: 'siteone', findingId: 'f1' } }],
+    });
+    const mockPerformance = vi.fn().mockResolvedValue({
+      status: 'complete',
+      metrics: [{ url: 'https://sizetune.com/', scores: { performance: 0.95 }, metrics: {} }],
+    });
+    const mockSearch = vi.fn().mockResolvedValue({
+      status: 'complete',
+      snapshot: {
+        schemaVersion: 1,
+        siteId: 'sizetune',
+        property: 'sc-domain:sizetune.com',
+        dateRange: { startDate: '2026-10-25', endDate: '2026-11-21' },
+        byQuery: [],
+        byPage: [],
+        totals: { clicks: 10, impressions: 100, ctr: 0.1, averagePosition: 5.0 },
+      },
+      opportunities: [{ id: 'opp-1', ruleId: 'striking-distance', title: 'Striking distance', target: { query: 'kw' } }],
+    });
+
+    const events: string[] = [];
+    const reporter: WorkflowReporter = {
+      onProgress: (step, msg) => events.push(`${step}:${msg}`),
+    };
+
+    const result = await runAuditWorkflow(
+      site,
+      {
+        discoveryFn: mockDiscovery,
+        technicalFn: mockTechnical,
+        performanceFn: mockPerformance,
+        searchFn: mockSearch,
+      },
+      undefined,
+      reporter
+    );
+
+    expect(result.status).toBe('complete');
+    expect(events.some((e) => e.startsWith('discover:'))).toBe(true);
+    expect(events.some((e) => e.startsWith('technical:'))).toBe(true);
+    expect(events.some((e) => e.startsWith('performance:'))).toBe(true);
+    expect(events.some((e) => e.startsWith('search:'))).toBe(true);
+  });
+
+  it('emits failure and skipped progress events when steps fail or are disabled', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'seo-workflow-'));
+    tempDirs.push(root);
+
+    const site = createMockSite(root, {
+      audits: { technical: false, performance: true, searchPerformance: true },
+    });
+
+    const mockDiscovery = vi.fn().mockResolvedValue(['https://sizetune.com/']);
+    const mockPerformance = vi.fn().mockRejectedValue(new Error('Unlighthouse timeout'));
+    const mockSearch = vi.fn().mockResolvedValue({
+      status: 'complete',
+      snapshot: {
+        schemaVersion: 1,
+        siteId: 'sizetune',
+        property: 'sc-domain:sizetune.com',
+        dateRange: { startDate: '2026-10-25', endDate: '2026-11-21' },
+        byQuery: [],
+        byPage: [],
+        totals: { clicks: 10, impressions: 100, ctr: 0.1, averagePosition: 5.0 },
+      },
+      opportunities: [],
+    });
+
+    const events: string[] = [];
+    const reporter: WorkflowReporter = {
+      onProgress: (step, msg) => events.push(`${step}:${msg}`),
+    };
+
+    const result = await runAuditWorkflow(
+      site,
+      {
+        discoveryFn: mockDiscovery,
+        performanceFn: mockPerformance,
+        searchFn: mockSearch,
+      },
+      undefined,
+      reporter
+    );
+
+    expect(result.status).toBe('partial');
+    expect(events.some((e) => e.startsWith('technical:Skipping'))).toBe(true);
+    expect(events.some((e) => e.includes('Unlighthouse audit failed'))).toBe(true);
   });
 });
