@@ -27,10 +27,10 @@ describe('Release Qualification Suite', () => {
     const content = await readFile(workflowPath, 'utf8');
     const parsed = parseYaml(content) as Record<string, unknown>;
 
-    // Triggers: push and workflow_dispatch
+    // Triggers: manual workflow_dispatch only
     const on = parsed.on as Record<string, unknown>;
     expect(on).toBeDefined();
-    expect(on.push || (Array.isArray(on) && on.includes('push'))).toBeTruthy();
+    expect(on.push).toBeUndefined();
     expect(on.workflow_dispatch || (Array.isArray(on) && on.includes('workflow_dispatch'))).toBeTruthy();
 
     // Node.js 24 and artifact upload
