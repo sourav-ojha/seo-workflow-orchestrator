@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { ToolAdapter } from './tool-adapter.js';
 
@@ -89,8 +90,16 @@ function validateTargets(originValue: string, urls: string[], cap: number): stri
   return [...unique].slice(0, cap);
 }
 
+export function resolveSiteOneBinary(override?: string): string {
+  if (override) return override;
+  if (process.env.SITEONE_CRAWLER_BIN?.trim()) return process.env.SITEONE_CRAWLER_BIN.trim();
+  const localBin = resolve(process.cwd(), 'bin', process.platform === 'win32' ? 'siteone-crawler.exe' : 'siteone-crawler');
+  if (existsSync(localBin)) return localBin;
+  return 'siteone-crawler';
+}
+
 export async function runSiteOne(options: SiteOneRunOptions): Promise<SiteOneRunResult> {
-  const binary = options.binary ?? process.env.SITEONE_CRAWLER_BIN ?? 'siteone-crawler';
+  const binary = resolveSiteOneBinary(options.binary);
   const timeoutMs = options.timeoutMs ?? 120_000;
   const maxVisitedUrls = options.maxVisitedUrls ?? 100;
   const requestTimeoutSeconds = options.requestTimeoutSeconds ?? 10;

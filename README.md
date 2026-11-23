@@ -11,6 +11,7 @@ Local-first CLI for repeatable SEO discovery and audits. Implements site configu
 
 ```sh
 pnpm install
+pnpm setup:tools # Downloads and sets up the SiteOne Crawler binary for your OS
 pnpm seo init
 pnpm seo config validate sites/sizetune.yaml
 pnpm seo sites list

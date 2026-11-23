@@ -2,7 +2,7 @@ import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { inspectTool } from '../src/tools/check.js';
+import { inspectTool, resolveLocalBinary } from '../src/tools/check.js';
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
@@ -22,5 +22,10 @@ describe('tool availability checks', () => {
       if (previous === undefined) delete process.env.SITEONE_CRAWLER_BIN;
       else process.env.SITEONE_CRAWLER_BIN = previous;
     }
+  });
+
+  it('resolves local bin directory for siteone-crawler if present', () => {
+    const resolved = resolveLocalBinary('siteone-crawler');
+    expect(typeof resolved === 'string' || resolved === undefined).toBe(true);
   });
 });

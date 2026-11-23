@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -9,9 +11,19 @@ export function versionFromNonzeroOutput(output: string): string | undefined {
   return clean.match(/version\s*:\s*([\w.+-]+)/i)?.[1];
 }
 
+export function resolveLocalBinary(name: string): string | undefined {
+  if (name === 'siteone-crawler') {
+    const localBin = resolve(process.cwd(), 'bin', process.platform === 'win32' ? 'siteone-crawler.exe' : 'siteone-crawler');
+    if (existsSync(localBin)) return localBin;
+  }
+  return undefined;
+}
+
 export async function inspectTool(name: string): Promise<ToolStatus> {
   try {
-    const configured = name === 'siteone-crawler' ? process.env.SITEONE_CRAWLER_BIN?.trim() : undefined;
+    const configured = name === 'siteone-crawler'
+      ? process.env.SITEONE_CRAWLER_BIN?.trim() || resolveLocalBinary(name)
+      : undefined;
     const lookup = process.platform === 'win32' ? 'where.exe' : 'which';
     const { stdout } = configured ? { stdout: configured } : await execFileAsync(lookup, [name], { timeout: 2_000, windowsHide: true });
     const executable = stdout.trim().split(/\r?\n/)[0];

@@ -1,5 +1,6 @@
 node_modules/
 dist/
+bin/
 .seo-data/
 .env*
 !.env.example
