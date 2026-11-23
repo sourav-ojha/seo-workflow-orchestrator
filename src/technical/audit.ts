@@ -9,6 +9,7 @@ import { SiteOneAdapter } from './siteone-adapter.js';
 import { normalizeSiteOneReport, type TechnicalFinding } from './siteone-normalizer.js';
 import { reconcileFindings } from './findings.js';
 import { renderCsvReport, renderJsonReport, renderMarkdownReport } from './reports.js';
+import type { WorkflowReporter } from '../workflow/runner.js';
 
 async function readPriorFindings(path: string): Promise<TechnicalFinding[]> {
   try {
@@ -21,11 +22,16 @@ async function readPriorFindings(path: string): Promise<TechnicalFinding[]> {
   }
 }
 
-export async function runTechnicalAudit(site: SiteConfig, urlListPath?: string): Promise<{ runId: string; status: 'complete' | 'partial' | 'failed'; findings: TechnicalFinding[]; path: string; error?: string }> {
+export async function runTechnicalAudit(
+  site: SiteConfig,
+  urlListPath?: string,
+  reporter?: WorkflowReporter
+): Promise<{ runId: string; status: 'complete' | 'partial' | 'failed'; findings: TechnicalFinding[]; path: string; error?: string }> {
   const store = new LocalRunStore(site.storage.path);
   const run = await store.start(site.site.id);
   const steps: { name: string; status: 'complete' | 'partial' | 'failed'; itemCount?: number; error?: string }[] = [];
   try {
+    reporter?.onProgress?.('discover', `[1/2] Discovering in-scope URLs for ${site.site.id}...`);
     const candidates = urlListPath
       ? parseUrlList(await readFile(urlListPath, 'utf8'), site.site.domain, site.discovery.maxPages)
       : site.discovery.sitemap.enabled
@@ -35,11 +41,15 @@ export async function runTechnicalAudit(site: SiteConfig, urlListPath?: string):
     if (!urls.length) throw new Error('Technical audit has no in-scope URLs. Provide --url-list or configure a same-origin sitemap.');
     steps.push({ name: 'discover', status: 'complete', itemCount: urls.length });
     await store.writeInventory(run, urls.map((url) => ({ url, sources: candidates.find((item) => item.url === url)?.sources ?? ['sitemap'] })));
+    reporter?.onProgress?.('discover', `✔ Discovered ${urls.length} URLs (run: ${run.manifest.runId})`);
+
+    reporter?.onProgress?.('technical', '[2/2] Running SiteOne technical crawl...');
     const toolResult = await new SiteOneAdapter().run({
       origin: site.site.domain,
       urls,
       outputDir: run.path,
       maxVisitedUrls: Math.min(1000, Math.max(urls.length, site.discovery.maxPages * 20)),
+      onLog: reporter?.onLog ? (chunk) => reporter.onLog!('siteone', chunk) : undefined,
     });
     const normalized = normalizeSiteOneReport(toolResult.report, site.site.domain, join('runs', run.manifest.runId, 'raw', 'siteone.json'));
     const visited = new Set((toolResult.report.results as { url?: unknown }[]).map((item) => item?.url).filter((url): url is string => typeof url === 'string').map((url) => {
@@ -63,9 +73,15 @@ export async function runTechnicalAudit(site: SiteConfig, urlListPath?: string):
     await store.writeFindings(site.site.id, findings);
     steps.push({ name: 'technical', status: completed ? 'complete' : 'partial', itemCount: normalized.findings.length, ...(completed ? {} : { error: 'SiteOne did not return results for every requested URL; lifecycle resolution was withheld.' }) });
     await store.finish(run, completed ? 'complete' : 'partial', steps);
+    if (completed) {
+      reporter?.onProgress?.('technical', `✔ SiteOne crawl completed (${findings.length} findings)`);
+    } else {
+      reporter?.onProgress?.('technical', `⚠ SiteOne crawl completed with partial results (${findings.length} findings)`);
+    }
     return { runId: run.manifest.runId, status: completed ? 'complete' : 'partial', findings, path: run.path, ...(completed ? {} : { error: 'SiteOne did not return results for every requested URL; lifecycle resolution was withheld.' }) };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    reporter?.onProgress?.('technical', `✖ SiteOne crawl failed: ${message}`);
     steps.push({ name: 'technical', status: 'failed', error: message });
     await store.finish(run, 'failed', steps);
     return { runId: run.manifest.runId, status: 'failed', findings: [], path: run.path, error: message };

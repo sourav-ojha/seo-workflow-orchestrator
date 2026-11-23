@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import { stringify } from 'yaml';
+import { createStreamLineBuffer } from '../src/cli.js';
 
 const workdirs: string[] = [];
 const cliPath = resolve('src/cli.ts');
@@ -306,5 +307,84 @@ describe('CLI site commands', () => {
     expect(shortVerboseRun.status).toBe(0);
     expect(shortVerboseRun.stdout).toContain('[siteone] crawling sample.test');
     expect(shortVerboseRun.stdout).toContain('[unlighthouse] auditing performance route');
+
+    // 4. Verbose run for specific typed audits (--type technical -v and --type performance -v)
+    const techVerbose = spawnSync(process.execPath, [tsxPath, cliPath, 'audit', 'sample', '--type', 'technical', '--url-list', urlList, '-v'], { cwd: result.cwd, encoding: 'utf8', env });
+    expect(techVerbose.status).toBe(0);
+    expect(techVerbose.stdout).toContain('[1/2] Discovering in-scope URLs for sample...');
+    expect(techVerbose.stdout).toContain('[2/2] Running SiteOne technical crawl...');
+    expect(techVerbose.stdout).toContain('[siteone] crawling sample.test');
+    expect(techVerbose.stdout).toContain('Audit complete.');
+
+    const perfVerbose = spawnSync(process.execPath, [tsxPath, cliPath, 'audit', 'sample', '--type', 'performance', '--url-list', urlList, '-v'], { cwd: result.cwd, encoding: 'utf8', env });
+    expect(perfVerbose.status).toBe(0);
+    expect(perfVerbose.stdout).toContain('[1/2] Discovering in-scope URLs for sample...');
+    expect(perfVerbose.stdout).toContain('[2/2] Running Unlighthouse performance audit (mobile)...');
+    expect(perfVerbose.stdout).toContain('[unlighthouse] auditing performance route');
+    expect(perfVerbose.stdout).toContain('Performance audit complete.');
+  });
+
+  describe('createStreamLineBuffer', () => {
+    it('buffers partial chunks and emits on complete lines', () => {
+      const lines: string[] = [];
+      const buffer = createStreamLineBuffer((line) => lines.push(line));
+
+      buffer.feed('hel');
+      expect(lines).toEqual([]);
+
+      buffer.feed('lo ');
+      expect(lines).toEqual([]);
+
+      buffer.feed('world\n');
+      expect(lines).toEqual(['hello world']);
+
+      buffer.feed('second line\nthird line\n');
+      expect(lines).toEqual(['hello world', 'second line', 'third line']);
+    });
+
+    it('cleanly handles standalone carriage returns (progress spinners) without leaving \\r in lines', () => {
+      const lines: string[] = [];
+      const buffer = createStreamLineBuffer((line) => lines.push(line));
+
+      buffer.feed('Scanning route 1\rScanning route 2\rScanning route 3\n');
+      expect(lines).toEqual(['Scanning route 1', 'Scanning route 2', 'Scanning route 3']);
+      for (const line of lines) {
+        expect(line).not.toContain('\r');
+      }
+    });
+
+    it('handles CRLF without emitting extra empty lines', () => {
+      const lines: string[] = [];
+      const buffer = createStreamLineBuffer((line) => lines.push(line));
+
+      buffer.feed('line 1\r\nline 2\r\n');
+      expect(lines).toEqual(['line 1', 'line 2']);
+    });
+
+    it('handles CRLF split across chunk boundary', () => {
+      const lines: string[] = [];
+      const buffer = createStreamLineBuffer((line) => lines.push(line));
+
+      buffer.feed('first\r');
+      expect(lines).toEqual(['first']);
+
+      buffer.feed('\nsecond\n');
+      expect(lines).toEqual(['first', 'second']);
+    });
+
+    it('flushes trailing partial content on flush()', () => {
+      const lines: string[] = [];
+      const buffer = createStreamLineBuffer((line) => lines.push(line));
+
+      buffer.feed('in-progress work...');
+      expect(lines).toEqual([]);
+
+      buffer.flush();
+      expect(lines).toEqual(['in-progress work...']);
+
+      // Subsequent flush does not duplicate
+      buffer.flush();
+      expect(lines).toEqual(['in-progress work...']);
+    });
   });
 });

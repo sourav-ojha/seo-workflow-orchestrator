@@ -306,4 +306,58 @@ describe('Audit Workflow Orchestration', () => {
       { source: 'unlighthouse', chunk: 'auditing performance route...' },
     ]);
   });
+
+  it('emits warning progress events when step finishes with partial status', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'seo-workflow-'));
+    tempDirs.push(root);
+
+    const site = createMockSite(root, {
+      audits: { technical: true, performance: true, searchPerformance: true },
+    });
+
+    const mockDiscovery = vi.fn().mockResolvedValue(['https://sizetune.com/']);
+    const mockTechnical = vi.fn().mockResolvedValue({
+      status: 'partial',
+      findings: [{ id: 'tech-1', ruleId: 'missing-meta', title: 'Missing Meta', severity: 'warning', status: 'new', rawEvidenceRef: 'siteone.json', evidence: {}, source: { tool: 'siteone', findingId: 'f1' } }],
+    });
+    const mockPerformance = vi.fn().mockResolvedValue({
+      status: 'partial',
+      metrics: [{ url: 'https://sizetune.com/', scores: { performance: 0.95 }, metrics: {} }],
+    });
+    const mockSearch = vi.fn().mockResolvedValue({
+      status: 'partial',
+      snapshot: {
+        schemaVersion: 1,
+        siteId: 'sizetune',
+        property: 'sc-domain:sizetune.com',
+        dateRange: { startDate: '2026-10-25', endDate: '2026-11-21' },
+        byQuery: [],
+        byPage: [],
+        totals: { clicks: 10, impressions: 100, ctr: 0.1, averagePosition: 5.0 },
+      },
+      opportunities: [],
+    });
+
+    const events: string[] = [];
+    const reporter: WorkflowReporter = {
+      onProgress: (step, msg) => events.push(`${step}:${msg}`),
+    };
+
+    const result = await runAuditWorkflow(
+      site,
+      {
+        discoveryFn: mockDiscovery,
+        technicalFn: mockTechnical,
+        performanceFn: mockPerformance,
+        searchFn: mockSearch,
+      },
+      undefined,
+      reporter
+    );
+
+    expect(result.status).toBe('partial');
+    expect(events.some((e) => e.includes('⚠ SiteOne crawl completed with partial results'))).toBe(true);
+    expect(events.some((e) => e.includes('⚠ Unlighthouse audit completed with partial results'))).toBe(true);
+    expect(events.some((e) => e.includes('⚠ Search opportunities evaluated with partial results'))).toBe(true);
+  });
 });

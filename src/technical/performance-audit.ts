@@ -9,16 +9,28 @@ import { runPerformanceAudit } from './performance-adapter.js';
 import { normalizeLabReport } from './performance-normalizer.js';
 import { comparePerformanceRuns, type PerformanceSnapshot } from './performance-comparison.js';
 import { renderPerformanceMarkdown } from './performance-reports.js';
+import type { WorkflowReporter } from '../workflow/runner.js';
 
-export async function runPerformanceAuditForSite(site: SiteConfig, strategy: 'mobile' | 'desktop', urlListPath?: string) {
+export async function runPerformanceAuditForSite(site: SiteConfig, strategy: 'mobile' | 'desktop', urlListPath?: string, reporter?: WorkflowReporter) {
   const store = new LocalRunStore(site.storage.path); const run = await store.start(site.site.id);
   try {
+    reporter?.onProgress?.('discover', `[1/2] Discovering in-scope URLs for ${site.site.id}...`);
     const urls = urlListPath ? parseUrlList(await readFile(urlListPath, 'utf8'), site.site.domain, site.discovery.maxPages).map((x) => x.url)
       : site.discovery.sitemap.enabled ? (await discoverFromSitemaps(site.discovery.sitemap.urls, site.site.domain, site.discovery.maxPages, site.discovery.include, site.discovery.exclude)).map((x) => x.url) : [];
     const filtered = applyUrlFilters([...new Set(urls)], site.discovery.include, site.discovery.exclude).slice(0, site.discovery.maxPages);
     if (!filtered.length) throw new Error('Performance audit has no in-scope URLs. Provide --url-list or configure a same-origin sitemap.');
     await store.writeInventory(run, filtered);
-    const result = await runPerformanceAudit({ origin: site.site.domain, urls: filtered, outputDir: run.path, strategy, maxRoutes: site.discovery.maxPages });
+    reporter?.onProgress?.('discover', `✔ Discovered ${filtered.length} URLs (run: ${run.manifest.runId})`);
+
+    reporter?.onProgress?.('performance', `[2/2] Running Unlighthouse performance audit (${strategy})...`);
+    const result = await runPerformanceAudit({
+      origin: site.site.domain,
+      urls: filtered,
+      outputDir: run.path,
+      strategy,
+      maxRoutes: site.discovery.maxPages,
+      onLog: reporter?.onLog ? (chunk) => reporter.onLog!('unlighthouse', chunk) : undefined,
+    });
     const jsonFiles = result.artifacts.filter((f) => /(^|\/)lighthouse\.json$/.test(f));
     if (!jsonFiles.length) throw new Error('Unlighthouse produced no Lighthouse JSON artifacts.');
     const rawReports = await Promise.all(jsonFiles.map(async (file) => JSON.parse(await readFile(join(result.rawDir, file), 'utf8')) as unknown));
@@ -30,9 +42,15 @@ export async function runPerformanceAuditForSite(site: SiteConfig, strategy: 'mo
     await store.writeArtifact(run, 'performance.json', snapshot);
     await store.writeArtifact(run, 'performance.md', renderPerformanceMarkdown(snapshot));
     await store.finish(run, snapshot.status, [{ name: 'discover', status: 'complete', itemCount: filtered.length }, { name: 'performance', status: snapshot.status, itemCount: records.length, ...(complete ? {} : { error: `Only ${records.length} of ${filtered.length} requested routes were audited; comparison is withheld.` }) }]);
+    if (complete) {
+      reporter?.onProgress?.('performance', `✔ Unlighthouse audit completed (${records.length} routes)`);
+    } else {
+      reporter?.onProgress?.('performance', `⚠ Unlighthouse audit completed with partial results (${records.length} routes)`);
+    }
     return { ...snapshot, path: run.path };
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
+    reporter?.onProgress?.('performance', `✖ Unlighthouse audit failed: ${message}`);
     await store.finish(run, 'failed', [{ name: 'performance', status: 'failed', error: message }]);
     throw new Error(`Performance run ${run.manifest.runId} failed: ${message}`);
   }

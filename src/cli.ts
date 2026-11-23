@@ -189,6 +189,48 @@ cli.command('discover <file>').description('Discover pages from configured sitem
     throw error;
   }
 });
+export function createStreamLineBuffer(onLine: (line: string) => void): {
+  feed: (chunk: string) => void;
+  flush: () => void;
+} {
+  let buffer = '';
+  let lastWasCR = false;
+
+  return {
+    feed(chunk: string) {
+      for (let i = 0; i < chunk.length; i++) {
+        const char = chunk[i];
+        if (char === '\r') {
+          lastWasCR = true;
+          if (buffer.length > 0) {
+            onLine(buffer);
+            buffer = '';
+          }
+        } else if (char === '\n') {
+          if (lastWasCR) {
+            lastWasCR = false;
+          } else {
+            if (buffer.length > 0) {
+              onLine(buffer);
+              buffer = '';
+            }
+          }
+        } else {
+          lastWasCR = false;
+          buffer += char;
+        }
+      }
+    },
+    flush() {
+      if (buffer.length > 0) {
+        onLine(buffer);
+        buffer = '';
+      }
+      lastWasCR = false;
+    },
+  };
+}
+
 cli.command('audit <siteId>')
   .description('Run an SEO audit (full end-to-end workflow or specific domain)')
   .option('-v, --verbose', 'enable verbose real-time streaming logs from tools')
@@ -199,6 +241,8 @@ cli.command('audit <siteId>')
     try {
       const site = await loadSiteConfig(siteId);
 
+      const lineBuffers = new Map<string, ReturnType<typeof createStreamLineBuffer>>();
+
       const reporter: WorkflowReporter = {
         onProgress: (_step, message) => {
           console.log(message);
@@ -206,64 +250,73 @@ cli.command('audit <siteId>')
         onLog: (source, chunk) => {
           if (!options.verbose) return;
           try {
-            const lines = chunk.split(/\r?\n/);
-            for (let i = 0; i < lines.length; i++) {
-              if (i === lines.length - 1 && lines[i] === '') continue;
-              process.stdout.write(`[${source}] ${lines[i]}\n`);
+            let lineBuf = lineBuffers.get(source);
+            if (!lineBuf) {
+              lineBuf = createStreamLineBuffer((line) => {
+                process.stdout.write(`[${source}] ${line}\n`);
+              });
+              lineBuffers.set(source, lineBuf);
             }
+            lineBuf.feed(chunk);
           } catch {
             // safe error isolation: ignore stream write errors
           }
         },
       };
 
-      // If no type specified, run full orchestrated workflow
-      if (!options.type) {
-        const result = await runAuditWorkflow(site, undefined, options.urlList, reporter);
-        console.log(`Audit ${result.status}. Run: ${result.runId}. Path: ${result.runPath}`);
-        if (result.status !== 'complete') {
-          console.error(`Incomplete domains: ${result.incompleteDomains.join(', ')}`);
-          for (const [domain, err] of Object.entries(result.errors)) {
-            console.error(`  - ${domain}: ${err}`);
+      try {
+        // If no type specified, run full orchestrated workflow
+        if (!options.type) {
+          const result = await runAuditWorkflow(site, undefined, options.urlList, reporter);
+          console.log(`Audit ${result.status}. Run: ${result.runId}. Path: ${result.runPath}`);
+          if (result.status !== 'complete') {
+            console.error(`Incomplete domains: ${result.incompleteDomains.join(', ')}`);
+            for (const [domain, err] of Object.entries(result.errors)) {
+              console.error(`  - ${domain}: ${err}`);
+            }
+            process.exitCode = 1;
           }
-          process.exitCode = 1;
+          return;
         }
-        return;
-      }
 
-      if (!['technical', 'performance', 'search'].includes(options.type)) {
-        console.error(`Unsupported audit type: ${options.type}`);
-        process.exitCode = 2;
-        return;
-      }
-
-      if (options.type === 'performance') {
-        if (options.strategy !== 'mobile' && options.strategy !== 'desktop') throw new Error('--strategy must be mobile or desktop');
-        const result = await runPerformanceAuditForSite(site, options.strategy, options.urlList);
-        console.log(`Performance audit ${result.status}. Run: ${result.runId}. URLs: ${result.metrics.length}`);
-        if (result.status !== 'complete') { console.error('Performance audit is incomplete; this run cannot be used for comparison.'); process.exitCode = 1; }
-        return;
-      }
-
-      if (options.type === 'technical') {
-        const result = await runTechnicalAudit(site, options.urlList);
-        console.log(`Audit ${result.status}. Run: ${result.runId}. Findings: ${result.findings.length}`);
-        if (result.status !== 'complete' && result.error) { console.error(result.error); process.exitCode = 1; }
-        return;
-      }
-
-      if (options.type === 'search') {
-        const searchConfig: SiteConfig = {
-          ...site,
-          audits: { technical: false, performance: false, searchPerformance: true },
-        };
-        const result = await runAuditWorkflow(searchConfig, undefined, options.urlList, reporter);
-        console.log(`Search audit ${result.status}. Run: ${result.runId}. Opportunities: ${result.opportunities.length}`);
-        if (result.status !== 'complete') {
-          console.error(`Incomplete domains: ${result.incompleteDomains.join(', ')}`);
-          process.exitCode = 1;
+        if (!['technical', 'performance', 'search'].includes(options.type)) {
+          console.error(`Unsupported audit type: ${options.type}`);
+          process.exitCode = 2;
+          return;
         }
-        return;
+
+        if (options.type === 'performance') {
+          if (options.strategy !== 'mobile' && options.strategy !== 'desktop') throw new Error('--strategy must be mobile or desktop');
+          const result = await runPerformanceAuditForSite(site, options.strategy, options.urlList, reporter);
+          console.log(`Performance audit ${result.status}. Run: ${result.runId}. URLs: ${result.metrics.length}`);
+          if (result.status !== 'complete') { console.error('Performance audit is incomplete; this run cannot be used for comparison.'); process.exitCode = 1; }
+          return;
+        }
+
+        if (options.type === 'technical') {
+          const result = await runTechnicalAudit(site, options.urlList, reporter);
+          console.log(`Audit ${result.status}. Run: ${result.runId}. Findings: ${result.findings.length}`);
+          if (result.status !== 'complete' && result.error) { console.error(result.error); process.exitCode = 1; }
+          return;
+        }
+
+        if (options.type === 'search') {
+          const searchConfig: SiteConfig = {
+            ...site,
+            audits: { technical: false, performance: false, searchPerformance: true },
+          };
+          const result = await runAuditWorkflow(searchConfig, undefined, options.urlList, reporter);
+          console.log(`Search audit ${result.status}. Run: ${result.runId}. Opportunities: ${result.opportunities.length}`);
+          if (result.status !== 'complete') {
+            console.error(`Incomplete domains: ${result.incompleteDomains.join(', ')}`);
+            process.exitCode = 1;
+          }
+          return;
+        }
+      } finally {
+        for (const buf of lineBuffers.values()) {
+          buf.flush();
+        }
       }
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
