@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 
 export type RunStatus = 'running' | 'complete' | 'partial' | 'failed';
 export interface RunStep { name: string; status: 'complete' | 'partial' | 'failed' | 'skipped'; itemCount?: number; error?: string }
@@ -281,7 +281,8 @@ export class LocalRunStore {
       } else {
         const safeBoundary = resolve(this.root, siteId, 'runs');
         const resolvedTarget = resolve(run.path);
-        if (!resolvedTarget.startsWith(safeBoundary) || resolvedTarget === safeBoundary) {
+        const safeBoundaryPrefix = safeBoundary.endsWith(sep) ? safeBoundary : safeBoundary + sep;
+        if (!resolvedTarget.startsWith(safeBoundaryPrefix) || resolvedTarget === safeBoundary) {
           result.failed.push({
             runId: run.runId,
             path: run.path,

@@ -22,8 +22,6 @@ jobs:
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 9
 
       - name: Set up Node.js 24
         uses: actions/setup-node@v4
@@ -54,7 +52,7 @@ jobs:
         run: |
           SITE_ID="${{ github.event.inputs.site || 'sizetune' }}"
           echo "Starting audit workflow for site: ${SITE_ID}"
-          pnpm start audit "${SITE_ID}"
+          pnpm run seo audit "${SITE_ID}"
 
       - name: Upload SEO audit artifacts
         uses: actions/upload-artifact@v4

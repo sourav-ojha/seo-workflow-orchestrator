@@ -1,7 +1,7 @@
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LocalRunStore } from '../src/storage/local-run-store.js';
 
 const dirs: string[] = [];
@@ -242,5 +242,29 @@ describe('LocalRunStore', () => {
     await createMockRun(root, 'sizetune', '2026-01-01T00-00-00-000Z-orphan', '2026-01-01T00:00:00.000Z', {}, false);
     const res4 = await store.pruneRuns('sizetune', { olderThanDays: 30, keepCount: 2 });
     expect(res4.pruned.map((r) => r.runId)).toContain('2026-01-01T00-00-00-000Z-orphan');
+  });
+
+  it('rejects candidate paths that prefix-match runs without trailing path separator', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'seo-store-'));
+    dirs.push(root);
+    const store = new LocalRunStore(root);
+
+    // Mock listRuns returning a run with path under `runs-backup` instead of `runs/`
+    const fakeRun = {
+      runId: 'fake-run',
+      siteId: 'sizetune',
+      path: join(root, 'sizetune', 'runs-backup', 'fake-run'),
+      startedAt: '2026-01-01T00:00:00.000Z',
+      status: 'complete' as const,
+      bytes: 100,
+    };
+    vi.spyOn(store, 'listRuns').mockResolvedValue([
+      { ...fakeRun, runId: 'recent', startedAt: new Date().toISOString() },
+      fakeRun,
+    ]);
+
+    const result = await store.pruneRuns('sizetune', { olderThanDays: 30, keepCount: 1 });
+    expect(result.failed.some((f) => f.runId === 'fake-run' && f.error.includes('Security error'))).toBe(true);
+    expect(result.pruned).toHaveLength(0);
   });
 });
