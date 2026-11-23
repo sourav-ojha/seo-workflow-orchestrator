@@ -7,6 +7,8 @@ const SENSITIVE_KEYS = new Set([
   'clientsecret',
   'code',
   'authorization',
+  'api_key',
+  'apikey',
 ]);
 
 const TOKEN_PATTERNS = [
@@ -14,7 +16,8 @@ const TOKEN_PATTERNS = [
   /ya29\.[A-Za-z0-9_-]+/g,
   /1\/\/[A-Za-z0-9_-]+/g,
   /GOCSPX-[A-Za-z0-9_-]+/g,
-  /(access_token|refresh_token|client_secret|code)=[^&\s]+/gi,
+  /AIza[0-9A-Za-z-_]{20,}/g,
+  /(access_token|refresh_token|client_secret|code|api_key|apikey)=[^&\s]+/gi,
 ];
 
 export function redactTokens<T>(input: T): T {
@@ -24,7 +27,8 @@ export function redactTokens<T>(input: T): T {
     str = str.replace(/ya29\.[A-Za-z0-9_-]+/g, '[REDACTED]');
     str = str.replace(/1\/\/[A-Za-z0-9_-]+/g, '[REDACTED]');
     str = str.replace(/GOCSPX-[A-Za-z0-9_-]+/g, '[REDACTED]');
-    str = str.replace(/(access_token|refresh_token|client_secret|code)=([^&\s]+)/gi, '$1=[REDACTED]');
+    str = str.replace(/AIza[0-9A-Za-z-_]{20,}/g, '[REDACTED]');
+    str = str.replace(/(access_token|refresh_token|client_secret|code|api_key|apikey)=([^&\s]+)/gi, '$1=[REDACTED]');
     return str as unknown as T;
   }
 

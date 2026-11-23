@@ -177,4 +177,80 @@ describe('CLI site commands', () => {
     expect(compare.status).toBe(0);
     expect(JSON.parse(compare.stdout)).toMatchObject({ dataKind: 'lab', comparable: true, strategy: 'mobile' });
   });
+
+  it('AC-1 & AC-2: prune preview and execute via CLI', async () => {
+    const result = await runInTemp();
+    await mkdir(join(result.cwd, 'sites'));
+    await writeFile(join(result.cwd, 'sites', 'sizetune.yaml'), stringify({
+      version: 1,
+      site: { id: 'sizetune', name: 'SizeTune', domain: 'https://sizetune.test/' },
+      discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 5 },
+      storage: { type: 'local', path: '.seo-data' },
+    }));
+
+    const runsDir = join(result.cwd, '.seo-data', 'sizetune', 'runs');
+    const now = Date.now();
+    const daysAgo = (days: number) => new Date(now - days * 86400 * 1000).toISOString();
+
+    // Create 10 runs spanning 60 days
+    const daysList = [2, 7, 13, 19, 25, 28, 35, 42, 49, 56];
+    for (const d of daysList) {
+      const rPath = join(runsDir, `run-day-${d}`);
+      await mkdir(rPath, { recursive: true });
+      await writeFile(join(rPath, 'manifest.json'), JSON.stringify({
+        runId: `run-day-${d}`,
+        siteId: 'sizetune',
+        status: 'complete',
+        startedAt: daysAgo(d),
+      }));
+      await writeFile(join(rPath, 'artifact.json'), JSON.stringify({ hello: 'world' }));
+    }
+
+    // AC-2: Preview mode
+    const preview = spawnSync(process.execPath, [tsxPath, cliPath, 'prune', 'sizetune', '--older-than', '30', '--keep', '3', '--preview'], { cwd: result.cwd, encoding: 'utf8' });
+    expect(preview.status).toBe(0);
+    expect(preview.stdout).toContain('Prune preview for site \'sizetune\'');
+    expect(preview.stdout).toContain('0 files modified or deleted');
+    expect(preview.stdout).toContain('reclaimable');
+
+    // Confirm nothing deleted
+    let remaining = await readdir(runsDir);
+    expect(remaining).toHaveLength(10);
+
+    // AC-1: Execute prune
+    const prune = spawnSync(process.execPath, [tsxPath, cliPath, 'prune', 'sizetune', '--older-than', '30', '--keep', '3'], { cwd: result.cwd, encoding: 'utf8' });
+    expect(prune.status).toBe(0);
+    expect(prune.stdout).toContain('Pruned 4 run(s)');
+
+    remaining = await readdir(runsDir);
+    expect(remaining).toHaveLength(6);
+    expect(remaining).not.toContain('run-day-35');
+    expect(remaining).toContain('run-day-2');
+  });
+
+  it('ER-1 & ER-2: validates arguments and errors cleanly', async () => {
+    const result = await runInTemp();
+    await mkdir(join(result.cwd, 'sites'));
+    await writeFile(join(result.cwd, 'sites', 'sizetune.yaml'), stringify({
+      version: 1,
+      site: { id: 'sizetune', name: 'SizeTune', domain: 'https://sizetune.test/' },
+      discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 5 },
+      storage: { type: 'local', path: '.seo-data' },
+    }));
+
+    // ER-1: unknown site
+    const unknownSite = spawnSync(process.execPath, [tsxPath, cliPath, 'prune', 'nonexistent'], { cwd: result.cwd, encoding: 'utf8' });
+    expect(unknownSite.status).toBe(2);
+    expect(unknownSite.stderr).toContain('Unknown site: nonexistent');
+
+    // ER-2: negative or non-integer --older-than
+    const invalidOlder = spawnSync(process.execPath, [tsxPath, cliPath, 'prune', 'sizetune', '--older-than', '-5'], { cwd: result.cwd, encoding: 'utf8' });
+    expect(invalidOlder.status).toBe(2);
+    expect(invalidOlder.stderr).toContain('Validation error: --older-than must be a non-negative integer.');
+
+    // ER-2: invalid --keep
+    const invalidKeep = spawnSync(process.execPath, [tsxPath, cliPath, 'prune', 'sizetune', '--keep', 'abc'], { cwd: result.cwd, encoding: 'utf8' });
+    expect(invalidKeep.status).toBe(2);
+    expect(invalidKeep.stderr).toContain('Validation error: --keep must be a non-negative integer.');
+  });
 });

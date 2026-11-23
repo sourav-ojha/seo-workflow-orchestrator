@@ -1,0 +1,84 @@
+name: SEO Audit CI
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      site:
+        description: 'Site identifier to audit'
+        required: true
+        default: 'sizetune'
+
+permissions:
+  contents: read
+
+jobs:
+  seo-audit:
+    name: Execute SEO Audit
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build orchestrator
+        run: pnpm run build
+
+      - name: Mask credentials
+        run: |
+          if [ -n "${{ secrets.GOOGLE_CLIENT_ID }}" ]; then
+            echo "::add-mask::${{ secrets.GOOGLE_CLIENT_ID }}"
+          fi
+          if [ -n "${{ secrets.GOOGLE_CLIENT_SECRET }}" ]; then
+            echo "::add-mask::${{ secrets.GOOGLE_CLIENT_SECRET }}"
+          fi
+
+      - name: Run SEO audit workflow
+        id: audit
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: |
+          SITE_ID="${{ github.event.inputs.site || 'sizetune' }}"
+          echo "Starting audit workflow for site: ${SITE_ID}"
+          pnpm start audit "${SITE_ID}"
+
+      - name: Upload SEO audit artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: seo-audit-data
+          path: .seo-data/
+          retention-days: 30
+
+      - name: Publish failure manifest
+        if: failure()
+        run: |
+          echo "## SEO Audit Failure Manifest" >> "$GITHUB_STEP_SUMMARY"
+          echo "The audit workflow did not complete successfully. Manifest contents:" >> "$GITHUB_STEP_SUMMARY"
+          if [ -d ".seo-data" ]; then
+            find .seo-data -name "manifest.json" | while read -r manifest; do
+              echo "### Manifest: $manifest" >> "$GITHUB_STEP_SUMMARY"
+              echo '```json' >> "$GITHUB_STEP_SUMMARY"
+              cat "$manifest" >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+            done
+          else
+            echo "No .seo-data directory found." >> "$GITHUB_STEP_SUMMARY"
+          fi

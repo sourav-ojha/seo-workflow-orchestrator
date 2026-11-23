@@ -20,6 +20,7 @@ import { FileOAuthCredentialStore } from './search/credentials/file-store.js';
 import { createOAuthAuthorizationUrl, handleOAuthCallbackServer, getRevocationInstructions, exchangeAuthCode } from './search/credentials/oauth-flow.js';
 import { validatePropertyFormat, verifyPropertyAccess } from './search/credentials/property-validator.js';
 import { redactTokens } from './search/credentials/redact.js';
+import { handlePruneCommand } from './commands/prune.js';
 
 const cli = new Command().name('seo').description('Local SEO workflow orchestrator').version('0.1.0');
 cli.command('init').description('Create a starter site configuration').action(async () => {
@@ -319,4 +320,19 @@ cli.command('report <siteId>').description('Render the latest technical findings
       else { console.error(`Unsupported report format: ${options.format}`); process.exitCode = 2; }
     } catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }
   });
+cli.command('prune <site>')
+  .description('Prune historical audit runs older than retention threshold')
+  .option('--older-than <days>', 'retention threshold in days (default: 90)')
+  .option('--keep <count>', 'minimum number of recent runs to keep (default: 5)')
+  .option('--preview', 'preview candidate runs and reclaimable bytes without deleting')
+  .option('--dry-run', 'alias for --preview')
+  .action(async (site: string, options: { olderThan?: string; keep?: string; preview?: boolean; dryRun?: boolean }) => {
+    try {
+      await handlePruneCommand(site, options);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+  });
+
 cli.parseAsync().catch((error: unknown) => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });
