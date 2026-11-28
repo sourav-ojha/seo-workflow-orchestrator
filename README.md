@@ -58,6 +58,8 @@ If an optional integration fails or is unconfigured, completed results persist, 
 
 ### Search Console & Deterministic Opportunities (`seo opportunities <site>`)
 
+For a comprehensive walkthrough of Google Cloud setup, one-time vs per-site workflows, and troubleshooting, see the [GSC Integration Guide](docs/gsc-setup-guide.md).
+
 Authenticates locally using the read-only scope `https://www.googleapis.com/auth/webmasters.readonly`. Credentials are stored locally with mode `0o600` at `.seo-data/<site>/credentials/gsc-oauth.json`. All tokens are redacted in logs and outputs. Access can be revoked anytime via `seo auth gsc <site> --revoke` or at [Google Account Permissions](https://myaccount.google.com/permissions).
 
 Evaluates 5 deterministic rules:

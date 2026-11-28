@@ -80,6 +80,7 @@ Enables or disables individual audit domains during full workflow execution:
 
 Defines third-party tool configurations:
 
+- `searchConsole.enabled` (boolean, default: false): Enables Google Search Console evaluation during workflow runs.
 - `searchConsole.property` (string): Google Search Console property URI (e.g. `sc-domain:example.com` or `https://example.com/`).
 
 ---

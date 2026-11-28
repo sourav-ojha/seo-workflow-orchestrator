@@ -15,3 +15,11 @@ discovery:
 storage:
   type: local
   path: .seo-data
+integrations:
+  searchConsole:
+    enabled: true
+    property: sc-domain:sizetune.com
+audits:
+  technical: true
+  performance: true
+  searchPerformance: true

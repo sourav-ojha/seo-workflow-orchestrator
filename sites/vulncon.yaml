@@ -8,6 +8,9 @@ discovery:
     enabled: true
     urls:
       - https://vulncon.in/sitemap.xml
+    exclude:
+        - https://vulncon.in/contact
+        - https://vulncon.in/group/register
   maxPages: 50
 storage:
   type: local
