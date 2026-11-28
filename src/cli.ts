@@ -1,4 +1,9 @@
 #!/usr/bin/env node
+try {
+  process.loadEnvFile?.();
+} catch {
+  // safe fallback: ignore if .env is missing or not supported
+}
 import { Command } from 'commander';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
