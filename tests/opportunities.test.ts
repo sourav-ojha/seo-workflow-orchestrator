@@ -119,6 +119,28 @@ describe('Deterministic Opportunity Rules', () => {
       expect(opps[0]?.comparisonPeriod?.prior.startDate).toBe('2026-09-27');
       expect(opps[0]?.explanation).toMatch(/dropped by 40(\.0)?%/);
     });
+
+    it('detects query-level decay when impressions drop significantly between periods', () => {
+      const prior = createMockSnapshot({
+        dateRange: { startDate: '2026-09-27', endDate: '2026-10-24' },
+        byQuery: [
+          { query: 'vulcon 2026', clicks: 20, impressions: 200, ctr: 0.1, position: 2.0, dataKind: 'search', dataState: 'final', measured: true },
+        ],
+      });
+      const current = createMockSnapshot({
+        dateRange: { startDate: '2026-10-25', endDate: '2026-11-21' },
+        byQuery: [
+          { query: 'vulcon 2026', clicks: 8, impressions: 80, ctr: 0.1, position: 5.0, dataKind: 'search', dataState: 'final', measured: true },
+        ],
+      });
+
+      const opps = detectOpportunities(current, prior).filter((o) => o.ruleId === 'query-decay');
+      expect(opps).toHaveLength(1);
+      expect(opps[0]?.target.query).toBe('vulcon 2026');
+      expect(opps[0]?.inputs.priorImpressions).toBe(200);
+      expect(opps[0]?.inputs.currentImpressions).toBe(80);
+      expect(opps[0]?.inputs.impressionDrop).toBe(120);
+    });
   });
 
   describe('Rule 4: High impressions, low clicks pages', () => {

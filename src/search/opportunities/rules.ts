@@ -18,6 +18,11 @@ export interface OpportunityRuleConfig {
     maxClickChangePct: number;
     minAbsoluteClickDrop: number;
   };
+  queryDecay: {
+    minPriorImpressions: number;
+    maxImpressionChangePct: number;
+    minAbsoluteImpressionDrop: number;
+  };
   highImpressionsLowClicks: {
     minImpressions: number;
     maxClicks: number;
@@ -45,6 +50,11 @@ export const DEFAULT_OPPORTUNITY_CONFIG: OpportunityRuleConfig = {
     maxClickChangePct: -0.2,
     minAbsoluteClickDrop: 10,
   },
+  queryDecay: {
+    minPriorImpressions: 50,
+    maxImpressionChangePct: -0.3,
+    minAbsoluteImpressionDrop: 20,
+  },
   highImpressionsLowClicks: {
     minImpressions: 500,
     maxClicks: 5,
@@ -70,6 +80,7 @@ export function detectOpportunities(
     highImpressionsLowCtr: { ...DEFAULT_OPPORTUNITY_CONFIG.highImpressionsLowCtr, ...configOverrides?.highImpressionsLowCtr },
     strikingDistance: { ...DEFAULT_OPPORTUNITY_CONFIG.strikingDistance, ...configOverrides?.strikingDistance },
     decliningPerformance: { ...DEFAULT_OPPORTUNITY_CONFIG.decliningPerformance, ...configOverrides?.decliningPerformance },
+    queryDecay: { ...DEFAULT_OPPORTUNITY_CONFIG.queryDecay, ...configOverrides?.queryDecay },
     highImpressionsLowClicks: { ...DEFAULT_OPPORTUNITY_CONFIG.highImpressionsLowClicks, ...configOverrides?.highImpressionsLowClicks },
     cannibalizationCandidate: { ...DEFAULT_OPPORTUNITY_CONFIG.cannibalizationCandidate, ...configOverrides?.cannibalizationCandidate },
   };
@@ -167,6 +178,46 @@ export function detectOpportunities(
             isCandidate: false,
             explanation: `Clicks for '${pageItem.page}' dropped by ${Math.abs(clickChangePct * 100).toFixed(1)}% (-${clickDrop} clicks, from ${priorItem.clicks} to ${pageItem.clicks}) compared to the prior period (${prior.dateRange.startDate}..${prior.dateRange.endDate} vs ${current.dateRange.startDate}..${current.dateRange.endDate}).`,
             suggestedAction: 'Inspect recent content changes, check Search Console indexing status for the URL, and analyze SERP competitors for ranking shifts.',
+          });
+        }
+      }
+    }
+
+    // Rule 3b: Query decay (prior-period query comparison)
+    const priorQueryMap = new Map(prior.byQuery.filter((q) => q.measured && q.query).map((q) => [q.query!, q]));
+    const { minPriorImpressions, maxImpressionChangePct, minAbsoluteImpressionDrop } = config.queryDecay;
+
+    for (const queryItem of current.byQuery) {
+      if (!queryItem.measured || !queryItem.query || queryItem.impressions === null) continue;
+      const priorItem = priorQueryMap.get(queryItem.query);
+      if (!priorItem || priorItem.impressions === null) continue;
+
+      if (priorItem.impressions >= minPriorImpressions) {
+        const impressionDrop = priorItem.impressions - queryItem.impressions;
+        const impressionChangePct = priorItem.impressions > 0 ? (queryItem.impressions - priorItem.impressions) / priorItem.impressions : 0;
+
+        if (impressionChangePct <= maxImpressionChangePct && impressionDrop >= minAbsoluteImpressionDrop) {
+          const confidence = impressionDrop >= minAbsoluteImpressionDrop * 3 ? 'high' : 'medium';
+          opportunities.push({
+            id: generateId('query-decay', queryItem.query),
+            ruleId: 'query-decay',
+            category: 'search',
+            title: `Decaying search query: '${queryItem.query}'`,
+            target: { query: queryItem.query },
+            inputs: {
+              currentImpressions: queryItem.impressions,
+              priorImpressions: priorItem.impressions,
+              impressionDrop,
+              impressionChangePct: Number(impressionChangePct.toFixed(4)),
+              currentClicks: queryItem.clicks ?? 0,
+              priorClicks: priorItem.clicks ?? 0,
+            },
+            thresholds: { minPriorImpressions, maxImpressionChangePct, minAbsoluteImpressionDrop },
+            comparisonPeriod,
+            confidence,
+            isCandidate: false,
+            explanation: `Search impressions for query '${queryItem.query}' dropped by ${Math.abs(impressionChangePct * 100).toFixed(1)}% (-${impressionDrop} impressions, from ${priorItem.impressions} to ${queryItem.impressions}).`,
+            suggestedAction: 'Update target content for this keyword, refresh dates, and evaluate if competing SERP results have shifted intent.',
           });
         }
       }

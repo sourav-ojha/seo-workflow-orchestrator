@@ -2,6 +2,9 @@ import type { TechnicalFinding } from '../technical/siteone-normalizer.js';
 import type { LabMetricRecord } from '../technical/performance-normalizer.js';
 import type { SearchMetricsSnapshot } from '../search/normalizer/types.js';
 import type { Opportunity } from '../search/opportunities/types.js';
+import type { CruxQueryResult } from '../performance/crux-types.js';
+import type { LinkGraphReport } from '../architecture/types.js';
+import type { ParsedSchemaItem } from '../technical/structured-data-types.js';
 
 export interface ConsolidatedReportData {
   site: { id: string; name: string; domain: string };
@@ -16,6 +19,9 @@ export interface ConsolidatedReportData {
   performanceMetrics: LabMetricRecord[];
   searchSnapshot?: SearchMetricsSnapshot;
   opportunities: Opportunity[];
+  crux?: CruxQueryResult;
+  linkGraph?: LinkGraphReport;
+  schemas?: ParsedSchemaItem[];
 }
 
 function csvEscape(val: unknown): string {
@@ -112,6 +118,43 @@ export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): 
     }
   }
   lines.push('');
+
+  // Performance (Field - CrUX)
+  if (data.crux?.metrics) {
+    lines.push('## Field Performance (Google CrUX 28-Day Real User Data)');
+    lines.push('> [!NOTE]');
+    lines.push(`> Field data reflects real-user 75th percentile Core Web Vitals collected by Chrome. Target: \`${data.crux.target}\` (${data.crux.isOriginFallback ? 'Origin-level aggregate' : 'URL-level'}).`);
+    lines.push('');
+    lines.push('| Metric | Real-User p75 | Rating |');
+    lines.push('|---|---|---|');
+    const m = data.crux.metrics;
+    if (m.lcpMs !== undefined) lines.push(`| Largest Contentful Paint (LCP) | ${(m.lcpMs / 1000).toFixed(2)}s | ${(m.lcpRating ?? 'unknown').toUpperCase()} |`);
+    if (m.inpMs !== undefined) lines.push(`| Interaction to Next Paint (INP) | ${m.inpMs}ms | ${(m.inpRating ?? 'unknown').toUpperCase()} |`);
+    if (m.cls !== undefined) lines.push(`| Cumulative Layout Shift (CLS) | ${m.cls.toFixed(3)} | ${(m.clsRating ?? 'unknown').toUpperCase()} |`);
+    if (m.fcpMs !== undefined) lines.push(`| First Contentful Paint (FCP) | ${(m.fcpMs / 1000).toFixed(2)}s | ${(m.fcpRating ?? 'unknown').toUpperCase()} |`);
+    if (m.ttfbMs !== undefined) lines.push(`| Time to First Byte (TTFB) | ${m.ttfbMs}ms | ${(m.ttfbRating ?? 'unknown').toUpperCase()} |`);
+    lines.push('');
+  }
+
+  // Site Architecture & Link Graph
+  if (data.linkGraph) {
+    lines.push('## Site Architecture & Internal Link Graph');
+    lines.push(`- Total Pages in Graph: ${data.linkGraph.totalPages}`);
+    lines.push(`- Maximum Click Depth from Homepage: ${data.linkGraph.maxClickDepth}`);
+    lines.push(`- Orphan Pages Detected: ${data.linkGraph.orphanPages.length ? data.linkGraph.orphanPages.join(', ') : 'None (All pages reachable via internal links)'}`);
+    lines.push('');
+  }
+
+  // Structured Data (Schema.org) Summary
+  if (data.schemas?.length) {
+    lines.push('## Structured Data (Schema.org) Summary');
+    lines.push('| Schema Type | Validity | Issues / Details |');
+    lines.push('|---|---|---|');
+    for (const s of data.schemas) {
+      lines.push(`| ${s.type} | ${s.valid ? 'Valid' : 'Invalid'} | ${s.errors?.join('; ') ?? 'Compliant with Schema.org specifications'} |`);
+    }
+    lines.push('');
+  }
 
   // Search Performance
   lines.push('## Search Performance (Google Search Console)');
@@ -244,6 +287,9 @@ export function renderConsolidatedJsonReport(data: ConsolidatedReportData): stri
     performance: data.performanceMetrics,
     search: data.searchSnapshot,
     opportunities: data.opportunities,
+    crux: data.crux,
+    linkGraph: data.linkGraph,
+    schemas: data.schemas,
     actionPlan,
   };
 

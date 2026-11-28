@@ -24,6 +24,17 @@ export const siteConfigSchema = z.object({
       property: z.string().min(1).optional(),
       dataState: z.enum(['final', 'all']).default('final'),
     }).optional(),
+    crux: z.object({
+      enabled: z.boolean().default(false),
+      apiKey: z.string().optional(),
+      formFactor: z.enum(['PHONE', 'DESKTOP', 'ALL_FORM_FACTORS']).default('ALL_FORM_FACTORS'),
+    }).optional(),
+    linkGraph: z.object({
+      enabled: z.boolean().default(true),
+    }).optional(),
+    structuredData: z.object({
+      enabled: z.boolean().default(true),
+    }).optional(),
   }).default({}).optional(),
   audits: z.object({
     technical: z.boolean().default(true),

@@ -19,6 +19,9 @@ import type { SearchMetricsSnapshot } from '../search/normalizer/types.js';
 import { detectOpportunities } from '../search/opportunities/rules.js';
 import type { Opportunity } from '../search/opportunities/types.js';
 import { redactTokens } from '../search/credentials/redact.js';
+import { CruxAdapter, type CruxQueryResult } from '../performance/crux-adapter.js';
+import { inspectPagesArchitectureAndSchemas, type LinkGraphReport } from '../architecture/page-inspector.js';
+import type { ParsedSchemaItem } from '../technical/structured-data-types.js';
 import {
   renderConsolidatedMarkdownReport,
   renderConsolidatedJsonReport,
@@ -48,6 +51,9 @@ export interface WorkflowResult {
   performanceRecords: LabMetricRecord[];
   searchSnapshot?: SearchMetricsSnapshot;
   opportunities: Opportunity[];
+  crux?: CruxQueryResult;
+  linkGraph?: LinkGraphReport;
+  schemas?: ParsedSchemaItem[];
 }
 
 function formatDate(date: Date): string {
@@ -71,6 +77,9 @@ export async function runAuditWorkflow(
   let performanceRecords: LabMetricRecord[] = [];
   let searchSnapshot: SearchMetricsSnapshot | undefined;
   let opportunities: Opportunity[] = [];
+  let cruxResult: CruxQueryResult | undefined;
+  let linkGraphReport: LinkGraphReport | undefined;
+  let schemasList: ParsedSchemaItem[] = [];
 
   // Step 1: Discovery
   let urls: string[] = [];
@@ -156,6 +165,29 @@ export async function runAuditWorkflow(
     steps.push({ name: 'technical', status: 'skipped' });
   }
 
+  // Step 2b: Architecture & Structured Data (JSON-LD) Validation
+  if (site.integrations?.linkGraph?.enabled !== false || site.integrations?.structuredData?.enabled !== false) {
+    try {
+      const inspection = await inspectPagesArchitectureAndSchemas({
+        urls,
+        origin: site.site.domain,
+        siteId: site.site.id,
+      });
+      linkGraphReport = inspection.linkGraph;
+      schemasList = inspection.schemas;
+      await store.writeArtifact(run, 'links.json', linkGraphReport);
+      if (inspection.findings.length > 0) {
+        technicalFindings = [...technicalFindings, ...inspection.findings];
+        await store.writeArtifact(run, 'technical-findings.json', { schemaVersion: 1, findings: technicalFindings });
+        await store.writeFindings(site.site.id, technicalFindings);
+      }
+      reporter?.onProgress?.('architecture', `✔ Architecture & schemas analyzed (${linkGraphReport.orphanPages.length} orphans, ${schemasList.length} schemas)`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      reporter?.onProgress?.('architecture', `⚠ Architecture & schema inspection skipped: ${message}`);
+    }
+  }
+
   // Step 3: Performance (Lab)
   if (site.audits?.performance !== false && site.integrations?.unlighthouse?.enabled !== false) {
     const configuredStrategies = site.integrations?.unlighthouse?.strategy;
@@ -221,6 +253,26 @@ export async function runAuditWorkflow(
   } else {
     reporter?.onProgress?.('performance', 'Skipping Unlighthouse performance audit (disabled)');
     steps.push({ name: 'performance', status: 'skipped' });
+  }
+
+  // Step 3b: Google CrUX (Field Data)
+  if (site.integrations?.crux?.enabled) {
+    try {
+      const cruxApiKey = site.integrations.crux.apiKey || process.env.GOOGLE_CRUX_API_KEY || process.env.CRUX_API_KEY;
+      const cruxAdapter = new CruxAdapter();
+      cruxResult = await cruxAdapter.query({
+        url: site.site.domain,
+        apiKey: cruxApiKey,
+        fallbackToOrigin: true,
+        outputDir: run.path,
+        formFactor: site.integrations.crux.formFactor ?? 'ALL_FORM_FACTORS',
+      });
+      await store.writeArtifact(run, 'crux.json', cruxResult);
+      reporter?.onProgress?.('performance', `✔ CrUX field data evaluated (${cruxResult.status})`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      reporter?.onProgress?.('performance', `⚠ CrUX field data query skipped: ${message}`);
+    }
   }
 
   // Step 4: Search Console & Deterministic Opportunities
@@ -364,6 +416,9 @@ export async function runAuditWorkflow(
     performanceMetrics: performanceRecords,
     searchSnapshot,
     opportunities,
+    crux: cruxResult,
+    linkGraph: linkGraphReport,
+    schemas: schemasList,
   };
 
   await store.writeArtifact(run, 'report.md', renderConsolidatedMarkdownReport(reportData));
@@ -384,5 +439,8 @@ export async function runAuditWorkflow(
     performanceRecords,
     searchSnapshot,
     opportunities,
+    crux: cruxResult,
+    linkGraph: linkGraphReport,
+    schemas: schemasList,
   };
 }

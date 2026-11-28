@@ -9,9 +9,17 @@ discovery:
     urls:
       - https://vulncon.in/sitemap.xml
     exclude:
-        - https://vulncon.in/contact
-        - https://vulncon.in/group/register
+      - https://vulncon.in/contact
+      - https://vulncon.in/group/register
   maxPages: 50
 storage:
   type: local
   path: .seo-data
+integrations:
+  searchConsole:
+    enabled: true
+    property: sc-domain:vulncon.in
+audits:
+  technical: true
+  performance: true
+  searchPerformance: true
