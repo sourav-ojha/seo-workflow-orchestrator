@@ -41,22 +41,22 @@
 - SizeTune edge headers / SSL profile
 
 **Steps:**
-- [ ] 1. Identify the hosting edge provider for `sizetune.com` (Cloudflare / reverse proxy).
-- [ ] 2. Update the minimum TLS version setting to **TLS 1.2** (or TLS 1.3).
+- [x] 1. Identify the hosting edge provider for `sizetune.com` (Cloudflare / reverse proxy).
+- [x] 2. Update the minimum TLS version setting to **TLS 1.2** (or TLS 1.3).
   - *Cloudflare:* SSL/TLS > Edge Certificates > **Minimum TLS Version: TLS 1.2**.
   - *Nginx (if direct):* `ssl_protocols TLSv1.2 TLSv1.3;`.
-- [ ] 3. Verify TLS configuration using curl / openssl:
+- [x] 3. Verify TLS configuration using curl / openssl:
   ```sh
   openssl s_client -connect sizetune.com:443 -tls1
   # Expected: handshake failure / protocol disabled
   openssl s_client -connect sizetune.com:443 -tls1_2
   # Expected: handshake succeeds
   ```
-- [ ] 4. Re-run technical crawl to verify both critical findings close:
+- [x] 4. Re-run technical crawl to verify both critical findings close:
   ```sh
   pnpm seo audit sizetune --type technical
   ```
-- [ ] 5. Confirm 0 technical issues remain in the generated report.
+- [x] 5. Confirm 0 technical issues remain in the generated report.
 
 ---
 
@@ -72,7 +72,7 @@
 - Tools directory: `/tools/`
 
 **Steps:**
-- [ ] 1. **Revamp Homepage Metadata:**
+- [x] 1. **Revamp Homepage Metadata:**
   - Update homepage `<title>` to lead with the brand name followed by high-converting value proposition:
     ```html
     <title>SizeTune — Free Online Image & Photo Resizer (No Upload Limits)</title>
@@ -81,7 +81,7 @@
     ```html
     <meta name="description" content="Resize, crop, and compress images directly in your browser with SizeTune. Fast, secure, and client-side processing for passports, online forms, and social media.">
     ```
-- [ ] 2. **Differentiate `/about/` Metadata & Intent:**
+- [x] 2. **Differentiate `/about/` Metadata & Intent:**
   - Change title to:
     ```html
     <title>About SizeTune — Free Client-Side Image Processing Tools</title>
@@ -90,13 +90,13 @@
     ```html
     <a href="https://sizetune.com/" rel="home">← Back to SizeTune Tools</a>
     ```
-- [ ] 3. **Differentiate `/tools/` Metadata & Intent:**
+- [x] 3. **Differentiate `/tools/` Metadata & Intent:**
   - Change title to:
     ```html
     <title>All Image & Photo Tools Directory | SizeTune</title>
     ```
   - Add explicit canonical self-reference `<link rel="canonical" href="https://sizetune.com/tools/">`.
-- [ ] 4. **Add Structured Data (JSON-LD) to Homepage:**
+- [x] 4. **Add Structured Data (JSON-LD) to Homepage:**
   - Add `WebApplication` and `Organization` schema to establish `https://sizetune.com/` as the canonical entity:
     ```html
     <script type="application/ld+json">
@@ -114,7 +114,7 @@
     }
     </script>
     ```
-- [ ] 5. Re-run audit to ensure valid tags:
+- [x] 5. Re-run audit to ensure valid tags:
   ```sh
   pnpm seo audit sizetune --type technical
   ```
@@ -134,14 +134,14 @@
 - `https://sizetune.com/kb-mb-size-converter/`
 
 **Steps:**
-- [ ] 1. **Optimize `/check-image-size/`:**
+- [x] 1. **Optimize `/check-image-size/`:**
   - Enhance `<h1>` and subheadings to include "Check Photo Resolution & Dimensions in KB/MB".
   - Add a quick FAQ or quick-reference table for standard dimensions (e.g., *What is 640x480 in KB?* Explain that 640x480 resolution typically ranges between 30 KB to 150 KB depending on compression and format).
-- [ ] 2. **Optimize `/resize-signature-to-10kb/`:**
+- [x] 2. **Optimize `/resize-signature-to-10kb/`:**
   - Add explicit tips on signature dimensions (e.g. 140x60 or 300x100 px), format recommendations (JPG vs PNG), and common government/exam form requirements.
-- [ ] 3. **Internal Cross-Linking:**
+- [x] 3. **Internal Cross-Linking:**
   - Ensure the `/check-image-size/` tool directly links to `/resize-image-to-20kb/` and `/resize-signature-to-10kb/`.
-- [ ] 4. Re-run discover step to ensure sitemaps and links remain coherent:
+- [x] 4. Re-run discover step to ensure sitemaps and links remain coherent:
   ```sh
   pnpm seo discover sites/sizetune.yaml
   ```
@@ -160,17 +160,17 @@
 - `/privacy/` & `/terms/` layout wrappers
 
 **Steps:**
-- [ ] 1. Inspect `/date-calculators/` for dynamic DOM insertions (e.g., date pickers, ad slots, or font flashes):
+- [x] 1. Inspect `/date-calculators/` for dynamic DOM insertions (e.g., date pickers, ad slots, or font flashes):
   - Reserve height for input containers and calculation result boxes (`min-height: ...`).
   - Ensure custom fonts use `font-display: swap` or fallback size adjustments (`size-adjust`).
-- [ ] 2. Inspect `/privacy/` and `/terms/` typography & containers:
+- [x] 2. Inspect `/privacy/` and `/terms/` typography & containers:
   - Check for lazy-loaded headers, banners, or unconstrained table elements.
   - Set explicit `min-height` or static dimensions on top navigation/header.
-- [ ] 3. Run lab performance audit targeting mobile strategy:
+- [x] 3. Run lab performance audit targeting mobile strategy:
   ```sh
   pnpm seo audit sizetune --type performance --strategy mobile
   ```
-- [ ] 4. Confirm CLS across all pages drops below **0.01**.
+- [x] 4. Confirm CLS across all pages drops below **0.01**.
 
 ---
 

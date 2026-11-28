@@ -8,9 +8,7 @@ discovery:
     enabled: true
     urls:
       - https://sizetune.com/sitemap-0.xml
-  exclude:
-    - https://sizetune.com/admin/**
-    - https://sizetune.com/api/**
+  exclude: []
   maxPages: 50
 storage:
   type: local
