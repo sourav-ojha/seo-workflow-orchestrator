@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { runCmd, startApp, registerCleanup, allowEnv } from './proc.mjs';
+import { runCmd, runCapture, startApp, registerCleanup, allowEnv } from './proc.mjs';
 import { factoryHome } from './factoryhome.mjs';
 
 export const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
@@ -99,6 +99,8 @@ export const CREDENTIAL_PATHS = Object.freeze([
 export const TOOLCHAIN_PATHS = Object.freeze([
   '.nvm', '.volta', '.fnm', '.asdf', '.pyenv', '.rustup', '.bun', '.cargo/bin', '.cargo/registry', '.local/share/pnpm',
 ]);
+// The default toolchain read list for `homes`: a caller that passes `readAllow` replaces it, so it adds its own dirs to this.
+export const defaultReadAllow = (homes = homeDirs()) => homes.flatMap((h) => TOOLCHAIN_PATHS.map((r) => path.join(h, r)));
 // `.local/bin` is NOT a default: it is a general scripts dir (a token in a script would be readable). Add it via readAllow if needed.
 // Toolchain layouts a node prefix under a home may live in (then the whole prefix is allowed, minus credential names).
 const NODE_TOOLCHAIN_DIRS = ['.nvm', '.volta', '.fnm', '.asdf', '.pyenv', '.bun', '.cargo', '.rustup'];
@@ -167,6 +169,22 @@ export const MACH_ALLOW = Object.freeze([
   'com.apple.system.logger', 'com.apple.logd', 'com.apple.diagnosticd', 'com.apple.trustd', 'com.apple.trustd.agent', 'com.apple.FSEvents',
 ]);
 
+// ---- browser role (Phase 1b). Measured in Slice 0 (docs/factory/spikes/browser-sandbox.md): chrome-headless-shell 158 (Playwright
+// 1.66.0-alpha-2026-11-09, @playwright/mcp 0.0.85) on macOS 26.6 needs NO exact mach name beyond MACH_ALLOW, NO POSIX shm or
+// semaphore and no kern.proc read. It needs exactly one prefix: Chromium's per-pid rendezvous service, which child processes look up
+// (without it every child dies and the browser crash-loops). Residual: a sandboxed browser can look up the rendezvous service of any
+// other running process whose bundle id is org.chromium.Chromium (other Chromium builds, other headless shells), never Google Chrome's.
+export const BROWSER_PROFILE_VERSION = 1;
+export const BROWSER_MACH_ALLOW = Object.freeze([]); // exact global names beyond MACH_ALLOW; measured, one at a time: none needed
+export const BROWSER_MACH_PREFIXES = Object.freeze(['org.chromium.Chromium.MachPortRendezvousServer.']); // `global-name-prefix` rules (each has a residual line)
+export const BROWSER_MACH_FORBIDDEN = Object.freeze({
+  names: Object.freeze(['com.apple.coreservices.launchservicesd', 'com.apple.lsd.modifydb', 'com.apple.lsd.open', 'com.apple.cfprefsd.agent',
+    'com.apple.SecurityServer', 'com.apple.securityd', 'com.apple.coreservices.appleevents']),
+  prefixes: Object.freeze(['com.apple.pasteboard.', 'com.apple.tccd']),
+});
+// POSIX shm and semaphores: 'deny' or a measured name prefix to allow. SysV IPC stays denied.
+export const BROWSER_IPC = Object.freeze({ shm: 'deny', sem: 'deny' });
+
 const within = (child, parent) => child === parent || child.startsWith(parent.endsWith('/') ? parent : `${parent}/`);
 const regexEscape = (s) => {
   if (s.includes('"')) throw new Error(`path cannot be used in an SBPL regex: ${s}`);
@@ -174,8 +192,15 @@ const regexEscape = (s) => {
 };
 const sameFile = (a, b) => { try { const x = fs.statSync(a), y = fs.statSync(b); return x.dev === y.dev && x.ino === y.ino; } catch { return false; } };
 
-function networkRules(network) {
-  if (network === 'none') return ['(deny network*)'];
+// `tmp` is the profile's run temp (realpath) or null.
+function networkRules(network, tmp) {
+  if (network === 'none') {
+    // Unix-domain sockets whose path is inside this run's own temp only (tsx's IPC server `$TMPDIR/tsx-<uid>/<pid>.pipe`): bind covers
+    // bind+listen, and accept needs no inbound rule; outbound covers connect. Measured: a socket in another run temp, the worktree or
+    // /private/var/run/mDNSResponder stays EPERM, as does a symlink or `..` path in the temp that resolves outside it; TCP stays denied.
+    if (!tmp) return ['(deny network*)'];
+    return ['(deny network*)', `(allow network-bind (local unix-socket ${subpath(tmp)}))`, `(allow network-outbound (remote unix-socket ${subpath(tmp)}))`];
+  }
   if (network === 'registries') {
     // Outbound TCP 443/80 to any PUBLIC host, plus the mDNSResponder socket so name resolution works (found empirically: without it every
     // lookup is ENOTFOUND; UDP 53 is not needed on macOS). Loopback is denied last. SBPL hosts can only be `*` or `localhost`, so LAN,
@@ -188,6 +213,13 @@ function networkRules(network) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`localhostPort must be an integer 1-65535: ${port}`);
     // Connect to localhost:<port> only; bind/listen (network-inbound) on that port only. No DNS, no other port, no other host.
     return ['(deny network*)', `(allow network-outbound (remote ip "localhost:${port}"))`, `(allow network-bind network-inbound (local ip "localhost:${port}"))`];
+  }
+  if (network && typeof network === 'object' && Object.keys(network).length === 1 && 'connectPort' in network) {
+    const port = network.connectPort;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`connectPort must be an integer 1-65535: ${port}`);
+    // The browser role: outbound to localhost:<port> only (no bind, no inbound on IP, no DNS), and unix sockets inside the run temp only.
+    return ['(deny network*)', `(allow network-outbound (remote ip "localhost:${port}"))`,
+      ...(tmp ? [`(allow network-bind (local unix-socket ${subpath(tmp)}))`, `(allow network-outbound (remote unix-socket ${subpath(tmp)}))`] : [])];
   }
   throw new Error(`network must be 'registries', 'none' or { localhostPort }: ${JSON.stringify(network)}`);
 }
@@ -227,25 +259,40 @@ const READ_ROOTS_EXTRA = ['/Users'];
 //   allow reads of node/toolchains; allow read+write of writable dirs; deny writes to .git in them; deny credential reads (LAST of the
 //   file rules); /dev writes; deny signals and process-info outside this sandbox; mach allowlist; network.
 // Writable dirs must be under realpath(FACTORY_HOME)/work or /tmp unless `unsafeAllowOutsideFactoryHome` (TESTS ONLY).
+// `readOnly` dirs (the cli run phase's worktree) are readable and never writable: they get only a file-read* allow, so the initial
+// `(deny file-write*)` still covers them. Same placement rules as writable dirs, and none may lie inside a writable dir (whose write
+// allow would cover it). Read-only is enforced BY PATH (SBPL subpath rules), not by inode. Probed: from the sandbox,
+// link() of a read-only file into a writable dir fails EPERM (so does creating a symlink there and renaming a file out of the worktree),
+// so no second name for a read-only file can be made. The by-inode check in the placement code below only confirms the path sits under FACTORY_HOME/work or /tmp.
 export function sandboxProfile({
-  writable = [], network, readDeny = [], readAllow, tmpDir, home, factoryHome: fhIn = factoryHome(), unsafeAllowOutsideFactoryHome = false, nodePaths,
+  writable = [], readOnly = [], network, readDeny = [], readAllow, tmpDir, home, factoryHome: fhIn = factoryHome(), unsafeAllowOutsideFactoryHome = false, nodePaths,
+  role = 'app', userTemps,
 } = {}) {
-  if (!Array.isArray(writable) || !Array.isArray(readDeny)) throw new Error('writable and readDeny must be arrays');
+  if (role !== 'app' && role !== 'browser') throw new Error(`unknown sandbox role: ${JSON.stringify(role)}`);
+  if (role === 'browser' && !(network && typeof network === 'object' && Object.keys(network).length === 1 && 'connectPort' in network)) throw new Error('the browser role needs network: { connectPort }');
+  if (role === 'app' && network && typeof network === 'object' && 'connectPort' in network) throw new Error('network { connectPort } is for the browser role only');
+  if (!Array.isArray(writable) || !Array.isArray(readOnly) || !Array.isArray(readDeny)) throw new Error('writable, readOnly and readDeny must be arrays');
   const homes = home === undefined ? homeDirs() : (Array.isArray(home) ? home : [home]).map(canonical);
   const fh = canonical(fhIn);
   const tmp = tmpDir ? realDir(tmpDir) : null;
   const wr = [...new Set([...writable.map(realDir), ...(tmp ? [tmp] : [])])];
+  const ro = [...new Set(readOnly.map(realDir))];
   // FACTORY_HOME is a deny ROOT (first deny), not a credential: re-denying it last would hide the worktree under FACTORY_HOME/work.
   const credentials = [...new Set([...defaultReadDeny(homes, fh).slice(1), ...readDeny].map(canonical))];
-  const denyRoots = [...new Set([...homes, ...READ_ROOTS_EXTRA.map(canonical), ...userTempDirs(), fh])];
-  for (const w of wr) {
-    if (w === '/') throw new Error('writable path must not be /');
-    for (const d of [...credentials, ...homes, fh]) if (within(d, w)) throw new Error(`writable path ${w} contains protected path ${d}`);
+  const denyRoots = [...new Set([...homes, ...READ_ROOTS_EXTRA.map(canonical), ...(userTemps ?? userTempDirs()), fh])];
+  const placed = (w, what) => {
+    if (w === '/') throw new Error(`${what} path must not be /`);
+    for (const d of [...credentials, ...homes, fh]) if (within(d, w)) throw new Error(`${what} path ${w} contains protected path ${d}`);
     if (!unsafeAllowOutsideFactoryHome) {
       const okRoots = [path.join(fh, 'work'), path.join(fh, 'tmp')];
-      if (!okRoots.some((r) => within(w, r) && w !== r)) throw new Error(`writable path ${w} must be inside ${okRoots.join(' or ')}`);
-      if (!okRoots.some((r) => [w, ...ancestorsOf(w)].some((a) => a !== w && sameFile(a, r)))) throw new Error(`writable path ${w} is not under FACTORY_HOME by inode`);
+      if (!okRoots.some((r) => within(w, r) && w !== r)) throw new Error(`${what} path ${w} must be inside ${okRoots.join(' or ')}`);
+      if (!okRoots.some((r) => [w, ...ancestorsOf(w)].some((a) => a !== w && sameFile(a, r)))) throw new Error(`${what} path ${w} is not under FACTORY_HOME by inode`);
     }
+  };
+  for (const w of wr) placed(w, 'writable');
+  for (const r of ro) {
+    placed(r, 'readOnly');
+    if (wr.some((w) => within(r, w))) throw new Error(`readOnly path ${r} is inside a writable path`);
   }
   const toolchains = (readAllow ?? homes.flatMap((h) => TOOLCHAIN_PATHS.map((r) => path.join(h, r))))
     .map((p) => { checkPath(p); return p; }).filter((p) => fs.existsSync(p)).map(canonical);
@@ -253,7 +300,7 @@ export function sandboxProfile({
   const node = nodeReadPaths({ nodePaths: nodePaths ?? defaultNodePaths(), homes, denyRoots });
   const readAllowAll = [...new Set([...node.subpaths, ...toolchains])];
   const ancestors = new Set();
-  for (const p of [...wr, ...readAllowAll, ...node.literals]) for (const a of ancestorsOf(p)) ancestors.add(a);
+  for (const p of [...wr, ...ro, ...readAllowAll, ...node.literals]) for (const a of ancestorsOf(p)) ancestors.add(a);
   const historyRegex = homes.map((h) => regexLit(`^${regexEscape(h)}/\\.[^/]*_history$`));
   // Credential-named files INSIDE an allowed toolchain dir (found by probe: ~/.nvm/.npmrc, a pnpm auth.json) stay denied too.
   const toolchainCreds = readAllowAll.map(credNameRule);
@@ -267,6 +314,7 @@ export function sandboxProfile({
   // Node's realpath lstats every ancestor of the cwd/script; stat only (no listing, no content) of the ancestors keeps that working.
   if (ancestors.size) lines.push(`(allow file-read-metadata ${[...ancestors].sort().map(literal).join(' ')})`);
   if (readAllowAll.length || node.literals.length) lines.push(`(allow file-read* ${[...readAllowAll.map(subpath), ...node.literals.map(literal)].join(' ')})`);
+  if (ro.length) lines.push(`(allow file-read* ${ro.map(subpath).join(' ')})`); // read only: no write allow follows for these
   if (wr.length) {
     lines.push(`(allow file-read* file-write* ${wr.map(subpath).join(' ')})`);
     // No `.git` (directory, gitfile or symlink; any case) can be created or written at ANY depth of a worktree: an embedded repo's
@@ -289,7 +337,19 @@ export function sandboxProfile({
   // unsandboxed app, cfprefsd (`defaults write`) writes ~/Library/Preferences, securityd (`security dump-keychain`) reads the keychain,
   // and the pasteboard leaks. So mach-lookup is deny-by-default with a short allowlist that node, npm, git, curl and python need.
   lines.push('(deny mach-lookup)', `(allow mach-lookup ${MACH_ALLOW.map((n) => `(global-name ${sbplString(n)})`).join(' ')})`);
-  lines.push(...networkRules(network));
+  if (role === 'browser' && (BROWSER_MACH_ALLOW.length || BROWSER_MACH_PREFIXES.length)) {
+    lines.push(`(allow mach-lookup ${[...BROWSER_MACH_ALLOW.map((n) => `(global-name ${sbplString(n)})`), ...BROWSER_MACH_PREFIXES.map((n) => `(global-name-prefix ${sbplString(n)})`)].join(' ')})`);
+  }
+  // Shared memory and semaphores are a same-user channel that bypasses every file rule: a sandboxed program could leave data in POSIX shm
+  // (confirmed with python3 multiprocessing.shared_memory) for an outside process to read. Denied for all three IPC classes.
+  // Residual: notification_center (darwin notifications) stays allowed through MACH_ALLOW and could still carry a few bits; see
+  // references/factory-driver.md known gaps.
+  lines.push('(deny ipc-posix-shm*)', '(deny ipc-posix-sem*)', '(deny ipc-sysv*)');
+  if (role === 'browser') {
+    if (BROWSER_IPC.shm !== 'deny') lines.push(`(allow ipc-posix-shm* (ipc-posix-name-prefix ${sbplString(BROWSER_IPC.shm)}))`);
+    if (BROWSER_IPC.sem !== 'deny') lines.push(`(allow ipc-posix-sem* (ipc-posix-name-prefix ${sbplString(BROWSER_IPC.sem)}))`);
+  }
+  lines.push(...networkRules(network, tmp));
   return `${lines.join('\n')}\n`;
 }
 
@@ -301,6 +361,23 @@ function realDir(p) {
   return real;
 }
 function ancestorsOf(p) { const out = []; for (let a = path.dirname(p); a !== path.dirname(a); a = path.dirname(a)) out.push(a); out.push('/'); return out.filter((a) => a !== '/'); }
+
+// The browser profile rendered from fixed fake inputs (homes, temps, node paths, port 40000), so its sha identifies the RULES, not the
+// machine. Real directories are made in a scratch dir (the profile builder needs them) and replaced by <ROOT> in the text.
+export function renderCanonicalBrowserProfile() {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'browser-canon-')));
+  try {
+    const mk = (...p) => { const d = path.join(root, ...p); fs.mkdirSync(d, { recursive: true }); return d; };
+    const fh = mk('fh'), tools = mk('tools'), tmp = mk('fh', 'tmp', 'b1');
+    mk('nodepfx', 'bin'); fs.writeFileSync(path.join(root, 'nodepfx', 'bin', 'node'), '');
+    const homes = ['/canon/home'];
+    const text = sandboxProfile({
+      role: 'browser', writable: [], tmpDir: tmp, network: { connectPort: 40000 }, home: homes, factoryHome: fh, userTemps: ['/canon/ut0', '/canon/ut1'],
+      nodePaths: [path.join(root, 'nodepfx', 'bin', 'node')], readAllow: [...defaultReadAllow(homes), tools],
+    });
+    return text.split(root).join('<ROOT>');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
 
 // The run temp dir a profile was built with (recorded in its `; factory-tmpdir:` comment), so TMPDIR is derived once.
 export function profileTmpDir(profile) {
@@ -359,6 +436,12 @@ function withTmp(env, tmpDir, profile) {
 export async function runSandboxed(argv, { cwd, env, timeoutS, profile, tmpDir, sandbox } = {}) {
   const full = sandboxArgv(argv, profile, sandbox);
   return runCmd(full, { cwd, env: withTmp(env, tmpDir, profile), timeoutS });
+}
+
+// runSandboxed with the output captured (runCapture): stdin written then closed, stdout and stderr kept separately up to maxBytes each.
+export async function runSandboxedCapture(argv, { cwd, env, timeoutS, profile, tmpDir, stdin, sandbox, maxBytes } = {}) {
+  const full = sandboxArgv(argv, profile, sandbox);
+  return runCapture(full, { cwd, env: withTmp(env, tmpDir, profile), timeoutS, stdin, maxBytes });
 }
 
 export function startSandboxed(argv, { cwd, env, profile, tmpDir, sandbox } = {}) {

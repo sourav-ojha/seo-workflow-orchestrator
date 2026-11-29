@@ -1,6 +1,7 @@
 // Project policy for the delivery-orchestrator, read once at init from a committed file. Zero dependencies.
 // Every key is validated; an unknown key is an error, so a typo can never silently weaken a rule.
 import { FEATURE_ID } from './queue.mjs';
+import { validUiPath } from './criteria.mjs';
 
 export const CONFIG_PATH = '.product/delivery.json';
 export const DEFAULT_PROTECTED = ['main', 'master', 'prod', 'production', 'release/*', 'release-*'];
@@ -16,6 +17,19 @@ const relPath = (v) => typeof v === 'string' && v && !v.startsWith('/') && !v.sp
 export const isLocalUrl = (u) => typeof u === 'string' && /^http:\/\/(?:localhost|127\.0\.0\.1):\d{1,5}(?:\/[^\s@]*)?$/.test(u);
 const keys = (o, allowed, at, errs) => { for (const k of Object.keys(o)) if (!allowed.includes(k)) errs.push(`${at}: unknown key "${k}" (allowed: ${allowed.join(', ')})`); };
 
+// The command verification runs for a CLI: a program on PATH or a path inside the checkout. Never an absolute path,
+// never a ".." segment in any element (so "./x/../../y" cannot leave the folder either). Returns a reason, or null.
+export function cliCommandProblem(command) {
+  if (!Array.isArray(command) || !command.length) return 'an argument list such as ["node","./src/cli.ts"]';
+  for (const el of command) {
+    if (typeof el !== 'string' || !el) return 'every element must be a non-empty string';
+    if (/[\u0000-\u001f]/.test(el)) return 'no element may contain a NUL, newline or other control character';
+    if (el.startsWith('/') || /^[A-Za-z]:[\\/]/.test(el) || el.startsWith('\\')) return `"${el}" is an absolute path; use a program on PATH or a path starting with ./`;
+    if (el.split(/[\\/]/).includes('..')) return `"${el}" has a ".." segment; the command must stay inside the repository`;
+  }
+  return null;
+}
+
 export function defaults() {
   return {
     version: 1,
@@ -26,16 +40,16 @@ export function defaults() {
     protected_branches: [...DEFAULT_PROTECTED],
     merge: { mode: 'pr-only', allow_tier3: false },
     autonomy: { level: 'L0', explicit: false },
-    budgets: { feature: { tokens: 3000000, turns: 400 } },
+    budgets: { feature: { tokens: 3000000, turns: 400, verify_tokens: 2000000 } },
     checks: { required: [], ignored: [], allow_without_ci: false },
     local_checks: [],
     hold_paths: [],
     limits: { max_fix_rounds: 2, max_failures: 2, ci_budget_s: 1800 },
     implementer_notes: '',
-    app: { setup: null, start: null, stop: null, base_url: null, ready: null, logs_dir: null, seed: null, env_example: null },
+    app: { setup: null, start: null, stop: null, base_url: null, ready: null, logs_dir: null, seed: null, env_example: null, cli: null, ui: null },
     tests: { setup: null, all: null, timeout_s: 900 },
     readiness: null, // null = not opted in
-    verification: { required: false, scenario_approval: 'auto', session_timeout_s: { builder: 1800, author: 900 }, max_turns: { builder: 200, author: 40 }, model: { builder: null, author: null }, test_globs: [] },
+    verification: { required: false, scenario_approval: 'auto', session_timeout_s: { builder: 1800, author: 900, evaluator: 900 }, max_turns: { builder: 200, author: 40, evaluator: 60 }, model: { builder: null, author: null, evaluator: null }, test_globs: [] },
   };
 }
 
@@ -93,8 +107,8 @@ export function parseConfig(raw) {
       if (raw.budgets.feature !== undefined) {
         if (!isObj(raw.budgets.feature)) errs.push('budgets.feature: expected an object');
         else {
-          keys(raw.budgets.feature, ['tokens', 'turns'], 'budgets.feature', errs);
-          const bounds = { tokens: [10000, 1000000000], turns: [10, 5000] };
+          keys(raw.budgets.feature, ['tokens', 'turns', 'verify_tokens'], 'budgets.feature', errs);
+          const bounds = { tokens: [10000, 1000000000], turns: [10, 5000], verify_tokens: [10000, 1000000000] };
           for (const [k, [lo, hi]] of Object.entries(bounds)) { const x = raw.budgets.feature[k]; if (x !== undefined) { if (Number.isInteger(x) && x >= lo && x <= hi) cfg.budgets.feature[k] = x; else errs.push(`budgets.feature.${k}: an integer ${lo}-${hi}`); } }
         }
       }
@@ -138,6 +152,33 @@ export function parseConfig(raw) {
     else {
       keys(raw.app, Object.keys(cfg.app), 'app', errs);
       for (const k of ['setup', 'start', 'stop', 'seed']) if (raw.app[k] !== undefined && raw.app[k] !== null) { const l = strList(raw.app[k], `app.${k}`, errs, 30); if (!l.length) errs.push(`app.${k}: an argument list such as ["npm","run","dev"]`); else cfg.app[k] = l; }
+      if (raw.app.cli !== undefined && raw.app.cli !== null) {
+        const c = raw.app.cli;
+        if (!isObj(c)) errs.push('app.cli: expected an object such as {"command":["node","./src/cli.ts"]}');
+        else {
+          keys(c, ['command', 'timeout_s'], 'app.cli', errs);
+          const t = c.timeout_s === undefined ? 30 : c.timeout_s;
+          if (!Number.isInteger(t) || t < 1 || t > 120) errs.push('app.cli.timeout_s: an integer 1-120');
+          if (c.command === undefined) errs.push('app.cli.command: required, an argument list such as ["node","./src/cli.ts"]');
+          else {
+            const before = errs.length;
+            const cmd = strList(c.command, 'app.cli.command', errs, 10);
+            const why = errs.length === before ? cliCommandProblem(cmd) : null;
+            if (why) errs.push(`app.cli.command: ${why}`);
+            if (errs.length === before && Number.isInteger(t) && t >= 1 && t <= 120) cfg.app.cli = { command: cmd, timeout_s: t };
+          }
+        }
+      }
+      if (raw.app.ui !== undefined && raw.app.ui !== null) {
+        const u = raw.app.ui;
+        if (!isObj(u)) errs.push('app.ui: expected an object such as {"entry":"/"}');
+        else {
+          keys(u, ['entry'], 'app.ui', errs);
+          const entry = u.entry === undefined ? '/' : u.entry;
+          if (typeof entry === 'string' && validUiPath(entry) && !/[<>{}]/.test(entry)) { if (Object.keys(u).every((k) => k === 'entry')) cfg.app.ui = { entry }; }
+          else errs.push('app.ui.entry: a page path starting with "/", up to 256 printable characters, no "//", "..", query, fragment or placeholder');
+        }
+      }
       if (raw.app.base_url !== undefined && raw.app.base_url !== null) { if (isLocalUrl(raw.app.base_url)) cfg.app.base_url = raw.app.base_url; else errs.push('app.base_url: http://localhost:<port> or http://127.0.0.1:<port>'); }
       for (const k of ['logs_dir', 'env_example']) if (raw.app[k] !== undefined && raw.app[k] !== null) { if (relPath(raw.app[k])) cfg.app[k] = raw.app[k]; else errs.push(`app.${k}: a relative path inside the repository`); }
       if (raw.app.ready !== undefined && raw.app.ready !== null) {
@@ -185,9 +226,9 @@ export function parseConfig(raw) {
       if (v.scenario_approval !== undefined) { if (['auto', 'human'].includes(v.scenario_approval)) cfg.verification.scenario_approval = v.scenario_approval; else errs.push('verification.scenario_approval: "auto" or "human"'); }
       const roles = (k, lo, hi, check, what) => {
         if (v[k] === undefined) return;
-        if (!isObj(v[k])) { errs.push(`verification.${k}: expected an object with builder and author`); return; }
-        keys(v[k], ['builder', 'author'], `verification.${k}`, errs);
-        for (const r of ['builder', 'author']) if (v[k][r] !== undefined) { if (check(v[k][r], lo, hi)) cfg.verification[k][r] = v[k][r]; else errs.push(`verification.${k}.${r}: ${what(lo, hi)}`); }
+        if (!isObj(v[k])) { errs.push(`verification.${k}: expected an object with builder, author and evaluator`); return; }
+        keys(v[k], ['builder', 'author', 'evaluator'], `verification.${k}`, errs);
+        for (const r of ['builder', 'author', 'evaluator']) if (v[k][r] !== undefined) { if (check(v[k][r], lo, hi)) cfg.verification[k][r] = v[k][r]; else errs.push(`verification.${k}.${r}: ${what(lo, hi)}`); }
       };
       const intIn = (x, lo, hi) => Number.isInteger(x) && x >= lo && x <= hi;
       roles('session_timeout_s', 60, 7200, intIn, (lo, hi) => `an integer ${lo}-${hi}`);

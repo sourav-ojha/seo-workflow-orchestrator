@@ -23,11 +23,11 @@ import { gitSafeOpts, gitEnv, verifyGitConfig, checkRepoMetadata, checkNoReplace
 import { parseConfig, CONFIG_PATH, remoteHost } from './lib/config.mjs';
 import { FEATURE_ID, ACTIVE, transition, frontmatter, discover, buildQueue, runStop } from './lib/queue.mjs';
 import { specFromBase, extractCriteria, criteriaHash, MAX_LINE } from './lib/criteria.mjs';
-import { loadScenarios, saveScenarios, lintScenarios, isCurrentApproved, approve, newCanary, checkRepoKey, scenariosHash } from './lib/scenarios.mjs';
+import { loadScenarios, saveScenarios, lintScenarios, isCurrentApproved, approve, newCanary, checkRepoKey, scenariosHash, SCEN_ID } from './lib/scenarios.mjs';
 import { runSession, materialiseSettings, renderPrompt, defaultHome, readBuilderResult } from './lib/sessions.mjs';
-import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES } from './lib/driver.mjs';
+import { sessionResult, nextAction, resumeAction, canHold, MAX_RESUMES, isoOrNull } from './lib/driver.mjs';
 import { acquire, inspect, LockError } from './lib/lock.mjs';
-import { verifyFeature, scanSurvivors, survivorPids, symptomBrief, postVerified } from './lib/verify.mjs';
+import { verifyFeature, scanSurvivors, survivorPids, symptomBrief, postVerified, verifiable } from './lib/verify.mjs';
 import { portOf, portInUse } from './lib/proc.mjs';
 import { makeRunTemp } from './lib/sandbox.mjs';
 import { readVerdict, verdictMatches } from './lib/verdict.mjs';
@@ -36,7 +36,9 @@ import { requiredStatusChecks } from './lib/readiness.mjs';
 import { readJson, writeJsonAtomic } from './lib/factoryhome.mjs';
 import { loadLocalConfig } from './lib/localconfig.mjs';
 import { CLASSIFIER_STATUS } from './lib/limits.mjs';
-import { addUsage, dayUsage, featureUsage, UsageError } from './lib/usage.mjs';
+import { browserCheck, saveBrowserProbe, browserStatus } from './lib/browser.mjs';
+import { EvaluatorFault, VerifyInterrupted, EVALUATOR_ESTIMATE_TOKENS } from './lib/evaluator.mjs';
+import { addUsage, dayUsage, featureUsage, verifyUsage, UsageError } from './lib/usage.mjs';
 import { checkBudget } from './lib/budget.mjs';
 import { addAttention, listAttention, resolveAttention } from './lib/attention.mjs';
 import { loadProbeResult, whyUnproven, HARD_STOPS, builderSettingsSha, PROBE_RUN } from './lib/hardstops.mjs';
@@ -65,7 +67,7 @@ class WipFailed extends Error {}
 const refuse = (msg, fix) => { throw new Refusal(msg, fix); };
 
 // ---- argv -----------------------------------------------------------------------------------------------------------------------
-const BOOL = new Set(['continue', 'now', 'json']);
+const BOOL = new Set(['continue', 'now', 'json', 'check']);
 export function parseArgs(argv) {
   const opt = {}; const pos = [];
   for (let i = 0; i < argv.length; i++) {
@@ -333,7 +335,15 @@ export function specSections(criteria) {
   if (criteria.ec.length) parts.push('', '### Edge cases', ...criteria.ec.map(ITEM));
   if (criteria.er.length) parts.push('', '### Error and failure scenarios', ...criteria.er.map(ITEM));
   if (criteria.contract.length) parts.push('', '### HTTP contract', ...criteria.contract.map((c) => `- \`${c.method} ${c.path}\``));
-  else parts.push('', '### HTTP contract', '(none: use UI scenarios only)');
+  else parts.push('', '### HTTP contract', '(none)');
+  const cli = criteria.cliContract || [];
+  // The arguments after the program name (the display name in the spec is dropped; the program is fixed by the project).
+  if (cli.length) parts.push('', '### CLI contract (arguments after the program name)', ...cli.map((c) => (c.words.length ? `- \`${c.words.join(' ')}\`` : '- (no arguments)')));
+  else parts.push('', '### CLI contract', '(none)');
+  // U3: one page path per line; `<name>` segments are parameterised pages, reached by steps only (never a `start`).
+  const ui = criteria.uiContract || [];
+  if (ui.length) parts.push('', '### UI contract (page paths)', ...ui.map((c) => `- \`/${c.segs.join('/')}\``));
+  else parts.push('', '### UI contract', '(none)');
   return parts.join('\n');
 }
 
@@ -362,23 +372,37 @@ function recordUsage(ctx, entry) {
 const capOk = (x) => typeof x === 'number' && Number.isFinite(x) && x >= 0;
 // The feature caps: the raised cap of the feature (f.budget_cap, set by --raise-budget) or the base policy's budgets.feature. A
 // malformed cap throws: a budget never fails open.
+// verify_tokens (U48): the raised verification cap when the raise set one, else the policy's; null when neither is a valid number
+// (only an evaluator session needs it, and it refuses then).
 export function featureCaps(ctx, f) {
   const raised = f && f.budget_cap !== undefined && f.budget_cap !== null;
   const caps = raised ? f.budget_cap : ctx.policy?.budgets?.feature;
   if (!caps || typeof caps !== 'object' || !capOk(caps.tokens) || !capOk(caps.turns)) throw new Error(`the ${raised ? `raised budget cap of ${f.id}` : 'feature budget cap'} is malformed`);
-  return { tokens: caps.tokens, turns: caps.turns };
+  if (raised && caps.verify_tokens !== undefined && !capOk(caps.verify_tokens)) throw new Error(`the raised budget cap of ${f.id} is malformed`);
+  const v = raised && caps.verify_tokens !== undefined ? caps.verify_tokens : ctx.policy?.budgets?.feature?.verify_tokens;
+  return { tokens: caps.tokens, turns: caps.turns, verify_tokens: capOk(v) ? v : null };
 }
-// Called before every builder and author session. Detects only (the caller's `interrupt` action holds or stops): null, or the
-// session result { step: 'session', kind: 'budget', scope: 'feature' | 'day', dim, used, cap }. Author sessions have no queue
-// feature and are checked against the day cap only. A corrupt usage store throws UsageError.
+// The usage the builder caps are checked against: every role's tokens and turns but the evaluator's (U48; author sessions are never
+// in f.sessions), so the builder cap counts builder tokens only.
+const builderUsage = (f) => featureUsage(f, { turnsExclude: ['evaluator'], tokensExclude: ['evaluator'] });
+// Called before every builder, author and evaluator session. Detects only (the caller's `interrupt` action holds or stops): null, or
+// the session result { step: 'session', kind: 'budget', scope: 'feature' | 'day', dim, used, cap }. Author sessions have no queue
+// feature and are checked against the day cap only. Evaluator sessions are checked against the verification cap
+// (budgets.feature.verify_tokens, dim verify_tokens) and the day cap; the builder's token and turn caps do not apply to them (U48).
+// A corrupt usage store throws UsageError.
 export function enforceBudget(ctx, f, role) {
   let caps = featureCaps(ctx, role === 'author' ? null : f);
   const dayCap = ctx.local?.budgets ? ctx.local.budgets.day_tokens : undefined;
   if (dayCap !== null && !capOk(dayCap)) throw new Error('the day budget cap is malformed');
-  const feat = role !== 'author' && f ? featureUsage(f) : null;
+  let verify;
+  if (role === 'evaluator') {
+    if (caps.verify_tokens === null) throw new Error('the verification budget cap (budgets.feature.verify_tokens) is malformed');
+    verify = { used: verifyUsage(f), cap: caps.verify_tokens };
+  }
+  const feat = role === 'builder' && f ? builderUsage(f) : null;
   if (!feat) caps = { tokens: Infinity, turns: Infinity };
   const day = dayCap === null ? { tokens: 0, turns: 0 } : dayUsage(ctx.fh, new Date(ctx.deps.clock.now()));
-  const r = checkBudget({ feature: feat || { tokens: 0, turns: 0 }, caps, day, dayCap });
+  const r = checkBudget({ feature: feat || { tokens: 0, turns: 0 }, caps, day, dayCap, verify });
   return r.ok ? null : { step: 'session', kind: 'budget', scope: r.scope, dim: r.dim, used: r.used, cap: r.cap };
 }
 // Fail closed at start: an unreadable or corrupt daily usage file refuses the command before any session.
@@ -438,11 +462,34 @@ export async function killLeftovers(ctx) {
     if (busy) ctx.out(`warning: app port ${port} is still in use after the stop`);
   }
 }
-// The verification seams with makeRunTemp recorded: each run temp this driver creates goes on ctx.runTemps (the stop sweep's env roots).
-export function verifySeamsFor(ctx) {
+// The verification seams with makeRunTemp recorded: each run temp this driver creates (the verification tmp and every browser run
+// temp, which verifyFeature makes through this seam) goes on ctx.runTemps (the stop sweep's env roots). With a feature, the ui
+// evaluator seams (Phase 1b) are wired to this run:
+//   beforeSession: the stop flag (graceful or --now, U33), then enforceBudget(ctx, f, 'evaluator') on the feature as the queue holds it
+//     now (the verification cap and the day cap); either ends verification as VerifyInterrupted before the session starts.
+//   onSession: the session's usage goes to f.sessions (role evaluator) and the daily usage store as each one ends (U32).
+//   shouldAbort / abortPollMs: sessionStop. recordGroup / recordMarker: the lock (the browser server's group, U41; each browser run
+//   temp, U55). holdLock: the lock's hold, so an exit or signal mid-session keeps that record for the next start to sweep. runSession: the account home and environment of the builder's sessions. browserStatus: this FACTORY_HOME.
+// deps.verifySeams (tests) override any of them.
+export function verifySeamsFor(ctx, f = null) {
   const given = ctx.deps.verifySeams || {};
   const make = given.makeRunTemp || makeRunTemp;
-  return { ...given, makeRunTemp: (...a) => { const d = make(...a); (ctx.runTemps ||= []).push(d); return d; } };
+  const ui = f ? {
+    beforeSession: () => {
+      if (stopRequested(ctx)) return { kind: 'stop' };
+      const cur = readQueue(ctx).features.find((x) => x.id === f.id) || f;
+      const b = enforceBudget(ctx, cur, 'evaluator');
+      return b ? { kind: 'budget', scope: b.scope, dim: b.dim, used: b.used, cap: b.cap } : null;
+    },
+    onSession: (e) => { update(ctx, f.id, (x) => { (x.sessions ||= []).push(e); }); recordUsage(ctx, e); },
+    shouldAbort: sessionStop(ctx).shouldAbort, abortPollMs: STOP_POLL_MS,
+    recordGroup: (pgid) => ctx.lock.recordGroup(pgid),
+    recordMarker: (dir) => ctx.lock.recordMarker(dir),
+    holdLock: () => ctx.lock.hold(),
+    runSession: (o) => (ctx.deps.runSession || runSession)({ ...o, home: ctx.deps.home || defaultHome(ctx.env), baseEnv: ctx.env, now: ctx.deps.clock.now() }),
+    browserStatus: () => browserNow(ctx),
+  } : {};
+  return { ...ui, ...given, makeRunTemp: (...a) => { const d = make(...a); (ctx.runTemps ||= []).push(d); return d; } };
 }
 // How long this feature (or author spec) already waited for a usage limit, and how many rate retries it used. Per feature: a new
 // feature starts at zero, and a session that ends normally resets it.
@@ -524,11 +571,22 @@ async function pauseFor(ctx, untilMs, pause) {
 }
 
 // One author session: an empty directory under FACTORY_HOME/run/, no tools, the spec items passed by the driver.
+// An invalid first reply (unparseable or rejected by the lint) gets ONE more session whose prompt carries the lint problem lines
+// (scenario ids and shapes only), through the same budget, usage and stop checks. An error of the first session is not retried.
+const RETRY_HEADER = 'A previous attempt at this task was rejected for the problems below. The previous reply is not shown. Return a complete new set of scenarios (the whole JSON object) that avoids them.';
+// The retry note: the header and at most 20 problem lines of at most 200 characters (ids and shapes only; never the earlier reply).
+export const retryNote = (problems) => `\n${RETRY_HEADER}\n${problems.slice(0, 20).map((p) => clean(p, 200)).filter(Boolean).map((l) => `- ${l}`).join('\n')}\n`;
 async function authorOne(ctx, spec, bc) {
+  const first = await authorOnce(ctx, spec, bc, '');
+  if (first.status !== 'invalid') return first;
+  if (stopRequested(ctx)) return { status: 'error', kind: 'stopped' };
+  return authorOnce(ctx, spec, bc, retryNote(first.problems));
+}
+async function authorOnce(ctx, spec, bc, extra) {
   const budget = enforceBudget(ctx, null, 'author');
   if (budget) return { status: 'error', kind: 'budget', budget };
   const canary = newCanary();
-  const prompt = renderPrompt('scenario-author', { FEATURE_ID: spec.id, CANARY: canary, SPEC_SECTIONS: specSections(bc.criteria) });
+  const prompt = renderPrompt('scenario-author', { FEATURE_ID: spec.id, CANARY: canary, SPEC_SECTIONS: specSections(bc.criteria) }) + extra;
   const runRoot = privateDir(path.join(privateDir(path.join(ctx.fh, 'run')), 'author'));
   const cwd = fs.mkdtempSync(path.join(runRoot, `${spec.id}-`));
   const home = ctx.deps.home || defaultHome(ctx.env);
@@ -538,7 +596,7 @@ async function authorOne(ctx, spec, bc) {
     const v = ctx.policy.verification;
     r = await (ctx.deps.runSession || runSession)({
       role: 'author', cwd, prompt, settingsFile, maxTurns: v.max_turns.author, timeoutS: v.session_timeout_s.author,
-      ...(ctx.modelOverride || v.model.author ? { model: ctx.modelOverride || v.model.author } : {}), home, baseEnv: ctx.env,
+      ...(ctx.modelOverride || v.model.author ? { model: ctx.modelOverride || v.model.author } : {}), home, baseEnv: ctx.env, now: ctx.deps.clock.now(),
       ...sessionStop(ctx),
       onSpawn: (x) => { try { ctx.lock.recordGroup(x.pgid); pgid = x.pgid; } catch { /* recorded best effort */ } },
     });
@@ -579,18 +637,28 @@ export async function cmdScenarios(ctx) {
   for (const id of only) if (!specs.some((s) => s.id === id)) refuse(`--only names ${id}, which has no spec on origin/${ctx.base}`);
   const pick = specs.filter((s) => (only.length ? only.includes(s.id) : s.status === 'ready' && s.delivery !== 'complete'));
   const mode = ctx.policy.verification.scenario_approval;
-  const counts = { stored: 0, current: 0, awaiting_approval: 0, invalid: 0, criteria_errors: 0, failed: 0 };
+  const counts = { stored: 0, current: 0, awaiting_approval: 0, invalid: 0, criteria_errors: 0, failed: 0, unverifiable: 0 };
   let code = 0;
   for (let i = 0; i < pick.length; i++) {
     const spec = pick[i];
     const bc = baseCriteria(ctx.git, ctx.base, spec.rel);
     if (!bc || !bc.criteria.ok) { counts.criteria_errors++; ctx.out(`${spec.id} criteria: ${bc ? bc.criteria.errors.length : 1} error(s) in the base spec; fix the spec first`); code = 1; continue; }
     const now = scenarioState(ctx.key, spec.id, bc, mode);
-    if (now.ok) { counts.current++; ctx.out(`${spec.id} scenarios: current and approved`); continue; }
-    if (now.why === 'unapproved') { counts.awaiting_approval++; approvalRow(ctx, spec.id); ctx.out(`${spec.id} scenarios: current, awaiting approval (factory scenarios --approve ${spec.id} --by <name>)`); continue; }
+    if (now.ok) {
+      const why = unverifiableWhy(ctx, now.doc, bc);
+      if (why) counts.unverifiable++;
+      counts.current++; ctx.out(`${spec.id} scenarios: current and approved${why ? `, unverifiable (${why})` : ''}`); continue;
+    }
+    if (now.why === 'unapproved') {
+      counts.awaiting_approval++; approvalRow(ctx, spec.id);
+      const why = unverifiableWhy(ctx, now.doc, bc);
+      if (why) counts.unverifiable++;
+      ctx.out(`${spec.id} scenarios: current, awaiting approval (factory scenarios --approve ${spec.id} --by <name>)${why ? `, unverifiable (${why})` : ''}`); continue;
+    }
     const r = await authorOne(ctx, spec, bc);
     if (r.status === 'error') {
       ctx.out(`${spec.id} author session: ${r.kind}`);
+      if (r.kind === 'settings_unsafe') ctx.out(`fix: ${SETTINGS_FIX}`); // the category only, never the refused key names
       // Interrupted author sessions are restarted from scratch (no partial context) after the same wait; a stop ends the command.
       if (r.kind === 'usage_limit' || r.kind === 'budget') {
         if (await authorInterrupt(ctx, spec, r) === 'retry') { i--; continue; }
@@ -604,9 +672,12 @@ export async function cmdScenarios(ctx) {
     if (r.status === 'invalid') { counts.invalid++; ctx.out(`${spec.id} scenarios rejected: ${r.problems.length} problem(s)`); for (const p of r.problems.slice(0, 50)) ctx.out(`  ${p}`); code = 1; continue; }
     const doc = mode === 'auto' ? approve(r.doc, 'auto') : r.doc;
     saveScenarios(ctx.key, spec.id, doc);
-    if (mode === 'auto') { counts.stored++; ctx.out(`${spec.id} scenarios: stored (${doc.scenarios.length}), approved: auto`); } else { counts.awaiting_approval++; approvalRow(ctx, spec.id); ctx.out(`${spec.id} scenarios: stored (${doc.scenarios.length}), awaiting approval (factory scenarios --approve ${spec.id} --by <name>)`); }
+    const why = unverifiableWhy(ctx, doc, bc);
+    if (why) counts.unverifiable++;
+    const tail = why ? `, unverifiable (${why})` : '';
+    if (mode === 'auto') { counts.stored++; ctx.out(`${spec.id} scenarios: stored (${doc.scenarios.length}), approved: auto${tail}`); } else { counts.awaiting_approval++; approvalRow(ctx, spec.id); ctx.out(`${spec.id} scenarios: stored (${doc.scenarios.length}), awaiting approval (factory scenarios --approve ${spec.id} --by <name>)${tail}`); }
   }
-  ctx.out(`scenarios: ${Object.entries(counts).map(([k, v]) => `${k} ${v}`).join(', ')}`);
+  ctx.out(`scenarios: ${Object.entries(counts).filter(([k, v]) => k !== 'unverifiable' || v > 0).map(([k, v]) => `${k} ${v}`).join(', ')}`);
   endRun('finished');
   return code;
 }
@@ -653,6 +724,47 @@ function approveCmd(ctx, id, by) {
   try { resolveAttention(ctx.fh, ctx.key, { id, kind: 'scenario_approval' }); } catch { /* advisory */ }
   ctx.out(`${id} scenarios: approved`);
   return 0;
+}
+
+// Why a stored scenario set cannot be run by the verifier now (fixed strings only), or null. `mixed contracts` comes from the base
+// spec (a CLI contract with an HTTP or a UI contract, U5; verifiable has no spec access) and has precedence over verifiable's own
+// reason. A set with ui scenarios also needs a current browser check (`needs browser`): the saved probe against the code now. The
+// tools-tree re-hash at start (U50, rehash: true) is 1b.2.
+export function unverifiableWhy(ctx, doc, bc) {
+  const c = bc?.criteria;
+  if (c?.cliContract?.length && (c.contract?.length || c.uiContract?.length)) return 'mixed contracts';
+  const v = verifiable(doc, ctx.policy, { browser: browserNow(ctx) });
+  return v.ok ? null : v.why;
+}
+// browserStatus for this FACTORY_HOME. deps.browserVersion (a test seam) stands in for the pinned version, which is `unpinned` until
+// the tools are approved and committed (Gate G-A): then every ui set reads `needs browser`.
+const browserOpts = (ctx) => (ctx.deps.browserVersion ? { version: ctx.deps.browserVersion } : {});
+const browserNow = (ctx) => { try { return browserStatus(ctx.fh, { rehash: false, ...browserOpts(ctx) }); } catch { return { ok: false, why: 'needs browser' }; } };
+const UNVERIFIABLE_FIX = {
+  'mixed kinds': 'a feature\'s scenarios must be all api, all cli, all ui, or api plus ui; give the spec one contract and re-author',
+  'mixed contracts': 'a feature\'s scenarios must be all api or all cli; give the spec one contract and re-author',
+  'needs app.cli': 'set app.cli in .product/delivery.json on the base branch',
+  'needs app.start': 'set app.start, app.base_url and app.ready on the base branch',
+  'needs app.ui': 'set app.ui (for example {"entry": "/"}) with app.start, app.base_url and app.ready on the base branch',
+  'needs browser': 'run factory browser --check (install the browser tools first if it says so)',
+  'no scenarios': 're-run factory scenarios',
+};
+// The first picked feature whose current scenarios the verifier cannot run: { id, why } or null (refused at run start).
+function firstUnverifiable(ctx, ids) {
+  const specs = new Map(baseSpecs(ctx.git, ctx.base, ctx.policy.features_dir).map((s) => [s.id, s]));
+  for (const id of ids) {
+    const s = specs.get(id);
+    const bc = s ? baseCriteria(ctx.git, ctx.base, s.rel) : null;
+    const st = s ? scenarioState(ctx.key, id, bc, ctx.policy.verification.scenario_approval) : { ok: false };
+    if (!st.ok) continue; // missingScenarios reports these
+    const why = unverifiableWhy(ctx, st.doc, bc);
+    if (why) return { id, why };
+  }
+  return null;
+}
+function refuseUnverifiable(ctx, ids) {
+  const u = firstUnverifiable(ctx, ids);
+  if (u) refuse(`${u.id} has scenarios the verifier cannot run (${u.why})`, UNVERIFIABLE_FIX[u.why]);
 }
 
 // ---- run: start checks ----------------------------------------------------------------------------------------------------------------
@@ -705,7 +817,7 @@ function deliver(ctx, ...args) {
   preflight(ctx.D, ctx.id.url);
   if (!ctx.lock.owned()) throw new Error('the factory lock is no longer ours');
   const r = run(process.execPath, [DELIVER, ...args, '--dir', ctx.D], { cwd: ctx.D, env: deliverEnv(ctx), timeout: 6 * 3600 * 1000 });
-  return { code: r.code, json: json(r.out) };
+  return { code: r.code, json: json(r.out), output: `${r.out || ''}\n${r.err || ''}` };
 }
 // deliver for a long wait (the CI wait): spawned in its own process group (recorded in the lock, so a crashed driver's next start
 // kills it), the stop flag polled every 5 s. A --now stop sends SIGTERM to the group and SIGKILL 10 s later -> { stopped: true }; a
@@ -807,6 +919,26 @@ function builderRoot(ctx) {
   if (bad(real)) refuse('the builder directory resolves into FACTORY_HOME', 'point FACTORY_BUILDER_HOME at a real directory outside FACTORY_HOME');
   return real;
 }
+// One line of an error for the terminal, with every path replaced by <path> (as the top-level handler does).
+// The clean(..., 400) cap is what bounds the path regexes (quadratic on uncapped input): do not remove it.
+// A path whose last segment has no dot and is followed by a space is redacted up to the next colon, quote or end of line (it may
+// hold a space: "/Users/John Smith"); a last segment with an extension ends the path ("/a/file.txt now").
+const redactPaths = (t) => t.replace(/((?:[A-Za-z]:)?(?:\/[^/:'"\n]+(?=\/))*\/[^\s/:'"]+\/?)([^:'"\n]*)/g, (m, p, rest) => {
+  const last = p.replace(/\/$/, '').split('/').pop();
+  return rest.startsWith(' ') && !last.includes('.') ? '<path>' : `<path>${redactPaths(rest)}`;
+});
+export const redactLine = (e) => redactPaths(clean(String(e?.message || e).split('\n')[0], 400).replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s/@]*@\S*/gi, '<url>')).replace(/[^\s'"]*\/[^\s'"]*/g, '<path>').slice(0, 200);
+// The cause of a failed deliver: deliver's `error:` line, else its first non-empty line, redacted. A refused feature branch keeps its
+// (safe) name, so the remedy in references/factory-driver.md can be followed.
+export function causeLine(output) {
+  const lines = String(output || '').split('\n').filter((l) => l.trim());
+  const line = (lines.find((l) => /^error:/.test(l)) || lines[0] || '').replace(/^error:\s*/, '');
+  const m = /^(.*?\bbranch )(\S+)( already exists locally.*)$/.exec(line);
+  if (m && /^[A-Za-z0-9._/-]{1,120}$/.test(m[2])) return `${redactLine(m[1]).trim()} ${m[2]} ${redactLine(m[3])}`.slice(0, 260);
+  return redactLine(line);
+}
+const LEFTOVER_FIX = 'a process still names the builder clone or its run dir in its arguments, environment (PWD, OLDPWD) or working directory: end it, and start factory from a shell that never changed into the clone';
+const SETTINGS_FIX = 'run factory with a HOME whose settings.json (in its .claude folder) holds only the allowed keys ($schema, model, env, permissions.deny, cleanupPeriodDays, includeCoAuthoredBy, and enabledPlugins and sandbox only when empty): a dedicated factory home, logged in to claude and gh. Logging in to claude in the factory home can add keys such as `theme`; after login reset the `settings.json` in that home\'s `.claude` folder to `{}` (references/factory-driver.md, "Before the first run")';
 const survivors = (ctx, markers) => (ctx.deps.survivors || scanSurvivors)(markers);
 // Every time, whether or not this process has touched the builder clone yet (a restart resuming at pr_open/ci_passed included).
 const builderRun = (ctx) => path.join(ctx.bRoot, 'run', ctx.key);
@@ -937,6 +1069,8 @@ const specRel = (ctx, f) => {
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || path.posix.basename(rel) !== `${f.id}.md` || /[\0\n]/.test(rel)) throw new Error('the feature spec path is not inside the driver clone');
   return rel;
 };
+// `deliver built` refuses a spec whose frontmatter does not say `delivery: complete`, so the brief names the implementer's Close step.
+const DELIVERY_TEXT = 'When every acceptance criterion is delivered and the tests pass, record it in the specification before the last commit (the implementer Close step: `delivery: complete` in the frontmatter and a row in its Delivery log); if not, report blocked with the reason.';
 const RESULT_TEXT = (id) => `At the end write .implementation/${id}/result.json: {"status":"done","summary":"..."} or {"status":"blocked","question":"..."}. Commit your work on the checked-out branch (never push, never open a pull request).`;
 // Briefs (spec "Builder result"): build = id + spec path; CI fix = check names + bounded tail; symptom fix = the symptom brief only.
 // An interrupted step (act.continue) gets the continue brief appended: feature id, step, continue from the branch and the ledger.
@@ -950,7 +1084,7 @@ function baseBrief(ctx, f, act) {
   const rel = specRel(ctx, f);
   const head = `${f.id}: specification ${rel}.`;
   switch (act.brief) {
-    case 'build': return { prompt: `Build ${head} Use the implementer skill, unattended. Put a short pull request description in .delivery/pr-${f.id}.md. ${RESULT_TEXT(f.id)}` };
+    case 'build': return { prompt: `Build ${head} Use the implementer skill, unattended. Put a short pull request description in .delivery/pr-${f.id}.md. ${DELIVERY_TEXT} ${RESULT_TEXT(f.id)}` };
     case 'local_fix': {
       const lines = (Array.isArray(f.local_failing) ? f.local_failing : []).slice(0, 10).map((x) => `- local check ${clean(x.name, 80)} failed: ${clean(x.tail, 400)}`);
       return { prompt: `Fix the local checks of ${head} Read the fix brief .implementation/${f.id}/fix-brief.md (implementer --fix-brief). ${RESULT_TEXT(f.id)}`, file: ['Local checks failed:', ...lines].join('\n') };
@@ -979,7 +1113,10 @@ function symptomLines(ctx, f) {
   try {
     const doc = SHA.test(String(f.verdict_sha)) ? readVerdict(ctx.key, f.id, f.verdict_sha) : null;
     const sc = loadScenarios(ctx.key, f.id);
-    if (doc && sc) lines = symptomBrief(doc.results.filter((r) => r.status !== 'pass' || r.flaky), sc, sc.canary);
+    // The cli failed-family words ({ 'S-n': word }) are not in the verdict file: they come from the in-memory result of the
+    // verification this process ran for this exact sha. After a driver restart they are absent and the brief has the generic line.
+    const fam = ctx.famMem?.[f.id]?.sha === f.verdict_sha ? ctx.famMem[f.id].families : null;
+    if (doc && sc) lines = symptomBrief(doc.results.filter((r) => r.status !== 'pass' || r.flaky).map((r) => (fam && typeof fam[r.id] === 'string' ? { ...r, failed: fam[r.id] } : r)), sc, sc.canary);
   } catch { lines = []; }
   return lines.length ? lines : ['behaviour does not satisfy the acceptance criteria'];
 }
@@ -1021,7 +1158,7 @@ async function builderSession(ctx, f, act) {
     try { settingsFile = materialiseSettings('builder', { factoryHome: ctx.fh, repoDir: ctx.B, home, runDir }); } catch (e) { if (e?.code === 'settings_unsafe') return { step: 'session', kind: 'settings_unsafe', keys: ['settings'] }; throw e; }
     r = await (ctx.deps.runSession || runSession)({
       role: 'builder', cwd: ctx.B, prompt: brief.prompt, settingsFile, maxTurns: v.max_turns.builder, timeoutS: v.session_timeout_s.builder,
-      ...(ctx.modelOverride || v.model.builder ? { model: ctx.modelOverride || v.model.builder } : {}), home, tmpDir, baseEnv: ctx.env,
+      ...(ctx.modelOverride || v.model.builder ? { model: ctx.modelOverride || v.model.builder } : {}), home, tmpDir, baseEnv: ctx.env, now: ctx.deps.clock.now(),
       ...sessionStop(ctx),
       onSpawn: (x) => { pgid = x.pgid; ctx.lock.recordGroup(x.pgid); },
     });
@@ -1163,24 +1300,58 @@ function stepPush(ctx, f) {
   const d = deliver(ctx, 'push', f.id);
   return d.code === 0 ? { step: 'push', kind: 'ok' } : { step: 'push', kind: 'error' };
 }
+// U48 preflight, before the first evaluator session of a verification: the expected cost (nUi x 2 x EVALUATOR_ESTIMATE_TOKENS) above
+// what is left of the verification cap parks the feature at ci_passed (a budget hold) before any session. An estimate, not a bound: a
+// hold mid-way stays possible (beforeSession).
+function verifyPreflight(ctx, f, nUi) {
+  const cap = featureCaps(ctx, f).verify_tokens;
+  if (cap === null) throw new Error('the verification budget cap (budgets.feature.verify_tokens) is malformed');
+  const used = verifyUsage(f);
+  return nUi * 2 * EVALUATOR_ESTIMATE_TOKENS > cap - used ? { step: 'session', kind: 'budget', scope: 'feature', dim: 'verify_tokens', used, cap } : null;
+}
+const EVIDENCE_FAULTS = new Set(['evidence_missing', 'evidence_untracked', 'evidence_bad_file', 'content_unmatched']);
+const nOk = (v) => (Number.isInteger(v) && v >= 0 ? v : 0);
+// A VerifyInterrupted as the session result the decision table routes (P2 interruptions at ci_passed: no WIP commit, STEP_OF has no
+// ci_passed), or null for a kind it does not know (then: threw).
+function interruptedResult(e) {
+  if (e.kind === 'limit') return { step: 'session', kind: 'usage_limit', limit: e.limit, resetAt: isoOrNull(e.resetAt) };
+  if (e.kind === 'stop') return { step: 'session', kind: 'stopped' };
+  if (e.kind === 'budget') return { step: 'session', kind: 'budget', scope: e.scope, dim: e.dim, used: e.used, cap: e.cap };
+  return null;
+}
 async function stepVerify(ctx, f) {
   noLiveBuilder(ctx); // spec P1.2: no builder process may still run when verification starts
   const spec = baseSpecs(ctx.git, ctx.base, ctx.policy.features_dir).find((s) => s.id === f.id);
   const bc = spec ? baseCriteria(ctx.git, ctx.base, spec.rel) : null;
   const st = scenarioState(ctx.key, f.id, bc, ctx.policy.verification.scenario_approval);
   if (!st.ok || !SHA.test(String(f.ci_sha))) return { step: 'verify', kind: 'threw' };
+  const nUi = st.doc.scenarios.filter((x) => x?.kind === 'ui').length;
+  if (nUi > 0) { const pre = verifyPreflight(ctx, f, nUi); if (pre) return pre; }
   const t0 = Date.now();
-  let r = null; let threw = false;
+  let r = null; let err = null;
   try {
-    r = await (ctx.deps.verifyFeature || verifyFeature)({ repoKey: ctx.key, id: f.id, sha: f.ci_sha, baseRef: OR(ctx.base), config: ctx.policy, scenarios: st.doc, criteriaHash: bc.hash, git: (...a) => gitSafeOpts(ctx.D, a) }, verifySeamsFor(ctx));
-  } catch { threw = true; }
-  const ok = !threw && (r?.verdict === 'pass' || r?.verdict === 'fail');
+    r = await (ctx.deps.verifyFeature || verifyFeature)({ repoKey: ctx.key, id: f.id, sha: f.ci_sha, baseRef: OR(ctx.base), config: ctx.policy, scenarios: st.doc, criteriaHash: bc.hash, git: (...a) => gitSafeOpts(ctx.D, a),
+      ...(ctx.modelOverride ? { evaluator: { model: ctx.modelOverride } } : {}) }, verifySeamsFor(ctx, f));
+  } catch (e) { err = e; }
+  const ok = !err && (r?.verdict === 'pass' || r?.verdict === 'fail');
+  if (ok && r.families && typeof r.families === 'object') (ctx.famMem ||= {})[f.id] = { sha: f.ci_sha, families: r.families };
   const failedIds = ok && r.verdict === 'fail' ? (r.doc?.results || []).filter((x) => x.status !== 'pass' || x.flaky).flatMap((x) => x.covers) : [];
+  // ui counts (U32), from the result or from the thrown error (verifyFeature attaches them to both). Counts only.
+  const ux = (r && typeof r === 'object' ? r : err && typeof err === 'object' ? err : null) || {};
+  const reasons = Array.isArray(ux.fault_reasons) ? ux.fault_reasons : [];
   update(ctx, f.id, (x) => {
     x.verify_runs = (x.verify_runs ?? 0) + 1; x.verify_ms = (x.verify_ms ?? 0) + (Date.now() - t0);
     if (ok) { x.verdict = r.verdict; x.verdict_sha = f.ci_sha; }
     if (failedIds.length) x.gap_criteria = [...new Set([...(x.gap_criteria || []), ...failedIds])].sort(); // CI passed, verification failed
+    if (nUi > 0) {
+      x.evaluator_faults = nOk(x.evaluator_faults) + nOk(ux.faults);
+      x.steered_runs = nOk(x.steered_runs) + nOk(ux.steered);
+      x.evidence_rejected = nOk(x.evidence_rejected) + reasons.filter((w) => EVIDENCE_FAULTS.has(w)).length;
+    }
+    if (ok) x.flaky_count = nOk(x.flaky_count) + (r.doc?.results || []).filter((y) => y.flaky === true).length;
   });
+  if (err instanceof VerifyInterrupted) return interruptedResult(err) ?? { step: 'verify', kind: 'threw' };
+  if (err instanceof EvaluatorFault) return { step: 'verify', kind: 'evaluator_fault' };
   if (!ok) return { step: 'verify', kind: 'threw' };
   return { step: 'verify', kind: r.verdict };
 }
@@ -1251,6 +1422,7 @@ function verdictFact(ctx, f, sha) {
 function sweep(ctx) {
   try { ctx.lock.killOrphans(); } catch { /* counted below */ }
   ctx.orphansAlive = ctx.lock.orphans().length;
+  const markersLeft = sweepMarkers(ctx);
   const plain = (d) => { try { const st = fs.lstatSync(d); return st.isDirectory() && !st.isSymbolicLink() && st.uid === process.getuid(); } catch { return false; } };
   const trash = path.join(ctx.fh, 'trash');
   if (plain(trash)) for (const n of fs.readdirSync(trash)) fs.rmSync(path.join(trash, n), { recursive: true, force: true });
@@ -1269,7 +1441,41 @@ function sweep(ctx) {
   const tmp = path.join(ctx.fh, 'tmp');
   const others = (() => { try { return fs.readdirSync(path.join(ctx.fh, 'locks')).filter((n) => n.endsWith('.lock') && n !== `${ctx.key}.lock`).length; } catch { return 0; } })();
   if (plain(tmp) && others === 0) for (const n of fs.readdirSync(tmp)) { const d = path.join(tmp, n); if (survivors(ctx, [d]) > 0) left++; else fs.rmSync(d, { recursive: true, force: true }); }
-  ctx.leftovers = left;
+  ctx.leftovers = left + markersLeft;
+}
+// U55: the browser run temps a dead driver recorded in the lock (its orphan markers). Every process the survivor scan can attribute to
+// them (TMPDIR or HOME inside one: Chromium and the browser server) is killed, re-scanned up to 3 times (one scan covers every marker:
+// a crashed long run can leave hundreds); then each dir is removed (only a plain directory of this user inside FACTORY_HOME/tmp) and
+// the markers leave the lock. If a process still carries one, they all stay recorded and count as a leftover (the run stops, as for
+// any leftover; the next start retries). Returns that count.
+function sweepMarkers(ctx) {
+  let list;
+  try { list = ctx.lock.orphanMarkers(); } catch { return 0; }
+  if (!list.length) return 0;
+  const scan = ctx.deps.survivorPids || survivorPids;
+  const real = (d) => { try { return fs.realpathSync(d); } catch { return null; } };
+  const tmpRoot = real(path.join(ctx.fh, 'tmp'));
+  const pause = () => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200); } catch { /* no wait */ } };
+  let clear = false;
+  for (let i = 0; i < 3 && !clear; i++) {
+    let sv;
+    try { sv = scan(list, { sandbox: list }); } catch { break; }
+    const kill = [...(sv.killable || [])].filter((pid) => pid !== process.pid && pid !== process.ppid);
+    for (const pid of kill) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+    if (kill.length) { pause(); try { sv = scan(list, { sandbox: list }); } catch { break; } }
+    clear = sv.ok === true && (sv.pids?.size ?? 0) === 0;
+    if (!clear) pause();
+  }
+  if (!clear) return 1;
+  for (const m of list) {
+    try {
+      const st = fs.lstatSync(m);
+      const r = real(m);
+      if (st.isDirectory() && !st.isSymbolicLink() && st.uid === process.getuid() && tmpRoot && r && r.startsWith(tmpRoot + path.sep)) fs.rmSync(m, { recursive: true, force: true });
+    } catch { /* already gone */ }
+  }
+  try { ctx.lock.forgetOrphanMarkers(list); } catch { /* retried at the next start */ }
+  return 0;
 }
 
 // ---- run: the loop ------------------------------------------------------------------------------------------------------------------
@@ -1333,6 +1539,7 @@ export async function cmdRun(ctx) {
     try { picked = buildQueue(discover(path.join(ctx.D, ctx.policy.features_dir)), { only, limit: opt.limit ? Number(opt.limit) : 0 }); } catch (e) { refuse(`the feature queue cannot be built: ${e.message.slice(0, 120)}`); }
     const bad = missingScenarios(ctx, picked.map((f) => f.id));
     if (bad.length) refuse(`features without current approved scenarios: ${bad.join(', ')}`, 'run "factory scenarios" (and approve them when scenario_approval is human)');
+    refuseUnverifiable(ctx, picked.map((f) => f.id));
     const d = deliver(ctx, 'init', ...(only.length ? ['--only', only.join(',')] : []), ...(opt.limit ? ['--limit', String(opt.limit)] : []));
     if (d.code !== 0) refuse('deliver init refused (readiness gate, config or repository checks)', `run "DELIVER_QUEUE=${ctx.queueFile} node deliver.mjs init --dir ${ctx.D} --dry-run" to see why`);
     if (!fs.existsSync(ctx.queueFile)) { ctx.out('no feature is ready'); return 0; }
@@ -1362,8 +1569,11 @@ export async function cmdRun(ctx) {
 }
 
 // --raise-budget ID[=TOKENS]: a feature parked by its budget (awaiting_human, hold kind budget) gets a raised cap (f.budget_cap) and
-// goes back to the step it was parked in (deliver unhold --to <budget_hold.from>), marked interrupted, so the run continues it from
-// the branch. Bare ID: the base policy's caps once more (the first raise doubles them); ID=N: the token cap is N, turns unchanged.
+// goes back to the step it was parked in (deliver unhold --to <budget_hold.from>). building and fixing are marked interrupted, so the
+// run continues the step from the branch; ci_passed (the verification cap, U48) verifies the same PR head again. Bare ID: the base
+// policy's caps once more (the first raise doubles them); ID=N: the token cap is N (for ci_passed, the verification cap), the rest
+// unchanged. A ci_passed raise raises verify_tokens only and is never refused for builder turns. The checks use the filtered usage: builder tokens and non-evaluator turns
+// against the builder caps, evaluator tokens against the verification cap (evaluator turns never count toward the turn cap).
 // planRaise only checks (it refuses, with the queue unchanged, for any other feature or a cap that would not help); applyRaise writes.
 function planRaise(ctx, spec) {
   const m = /^(FEATURE-\d+)(?:=([1-9]\d{0,11}))?$/.exec(String(spec));
@@ -1372,11 +1582,28 @@ function planRaise(ctx, spec) {
   if (!f) refuse(`${m[1]} is not in the queue`);
   if (f.state !== 'awaiting_human' || f.hold_kind !== 'budget') refuse(`${f.id} is not held for a budget (state ${f.state}${f.hold_kind ? `, hold ${clean(f.hold_kind, 32)}` : ''})`, 'only a feature parked by its budget can be raised (factory status lists them)');
   const from = f.budget_hold?.from;
-  if (from !== 'building' && from !== 'fixing') refuse(`${f.id} has no building or fixing budget hold recorded`);
+  if (!['building', 'fixing', 'ci_passed'].includes(from)) refuse(`${f.id} has no building, fixing or ci_passed budget hold recorded`);
   let orig; let cur;
   try { orig = featureCaps(ctx, null); cur = featureCaps(ctx, f); } catch (e) { refuse(e.message, `fix the budget caps (budgets.feature in ${CONFIG_PATH}, budget_cap of ${f.id})`); }
-  const caps = m[2] !== undefined ? { tokens: Number(m[2]), turns: cur.turns } : { tokens: cur.tokens + orig.tokens, turns: cur.turns + orig.turns };
-  const used = featureUsage(f);
+  const used = builderUsage(f);
+  // A builder raise keeps a verification cap an earlier ci_passed raise set (otherwise the policy's applies, as before).
+  const keepV = f.budget_cap?.verify_tokens !== undefined && cur.verify_tokens !== null ? { verify_tokens: cur.verify_tokens } : {};
+  if (from === 'ci_passed') {
+    if (cur.verify_tokens === null || orig.verify_tokens === null) refuse(`the verification budget cap of ${f.id} is malformed`, `fix budgets.feature.verify_tokens in ${CONFIG_PATH}`);
+    const caps = { tokens: cur.tokens, turns: cur.turns, verify_tokens: m[2] !== undefined ? Number(m[2]) : cur.verify_tokens + orig.verify_tokens };
+    const usedV = verifyUsage(f);
+    const what = `the raised verification cap of ${f.id} (verify_tokens ${caps.verify_tokens}) is not above what it used (verify_tokens ${usedV})`;
+    // No builder turn check here (final review I2): verification uses no builder turns, a builder session can overshoot the turn cap
+    // (enforceBudget checks before a session only), and a later fix round is checked before its builder session anyway.
+    if (caps.verify_tokens <= usedV) refuse(what, `pass a larger cap: factory run --raise-budget ${f.id}=<tokens>, or factory run --raise-budget ${f.id}`);
+    // A cap the U48 preflight would park again at once does not help either.
+    let nUi = 0;
+    try { nUi = (loadScenarios(ctx.key, f.id)?.scenarios || []).filter((x) => x?.kind === 'ui').length; } catch { nUi = 0; }
+    const need = nUi * 2 * EVALUATOR_ESTIMATE_TOKENS;
+    if (need > caps.verify_tokens - usedV) refuse(`the raised verification cap of ${f.id} (verify_tokens ${caps.verify_tokens}) leaves less than the expected cost of its ui verification (${need} for ${nUi} ui scenario(s), ${usedV} used)`, `pass a larger cap: factory run --raise-budget ${f.id}=${usedV + need}`);
+    return { id: f.id, from, caps };
+  }
+  const caps = m[2] !== undefined ? { tokens: Number(m[2]), turns: cur.turns, ...keepV } : { tokens: cur.tokens + orig.tokens, turns: cur.turns + orig.turns, ...keepV };
   const what = `the raised cap of ${f.id} (tokens ${caps.tokens}, turns ${caps.turns}) is not above what it used (tokens ${used.tokens}, turns ${used.turns})`;
   // =N changes tokens only: when turns is the spent dimension only the bare form (which raises both) can help.
   if (caps.turns <= used.turns) refuse(what, `raise both caps: factory run --raise-budget ${f.id}`);
@@ -1388,7 +1615,7 @@ function applyRaise(ctx, { id, from, caps }) {
   if (d.code !== 0 || readQueue(ctx).features.find((x) => x.id === id)?.state !== from) refuse(`deliver unhold ${id} failed`, `run "DELIVER_QUEUE=${ctx.queueFile} node deliver.mjs status" to see the feature`);
   update(ctx, id, (x) => { x.budget_cap = caps; });
   try { resolveAttention(ctx.fh, ctx.key, { id, kind: 'budget' }); } catch { /* the row stays: harmless */ }
-  ctx.out(`${id} budget raised: tokens ${caps.tokens}, turns ${caps.turns}; continuing at ${from}`);
+  ctx.out(from === 'ci_passed' ? `${id} budget raised: verify_tokens ${caps.verify_tokens}; continuing at ${from}` : `${id} budget raised: tokens ${caps.tokens}, turns ${caps.turns}; continuing at ${from}`);
 }
 
 async function loop(ctx) {
@@ -1442,6 +1669,8 @@ async function loop(ctx) {
         try { addAttention(ctx.fh, ctx.key, { id: f.id, kind, severity: 'high', what: 'the WIP commit of the interrupted session failed: the work is uncommitted in the builder clone', run: 'factory run --continue' }); } catch { /* the jsonl row and the terminal line remain */ }
       }
       ctx.out(`stopped: ${kind}`);
+      if (kind === 'leftovers') ctx.out(`fix: ${LEFTOVER_FIX}`);
+      else if (kind === 'error') ctx.out(`error: ${redactLine(e)}`);
       ctx.stopReason = kind;
       return finish(ctx, 2);
     }
@@ -1467,7 +1696,12 @@ async function execute(ctx, q, f, act, last = null) {
   switch (act.do) {
     case 'next': {
       const d = deliver(ctx, 'next');
-      if (d.code !== 0) { ctx.out('stopped: deliver next failed'); return { end: 2 }; }
+      if (d.code !== 0) {
+        ctx.out('stopped: deliver next failed');
+        const cause = causeLine(d.output);
+        if (cause) ctx.out(`cause: ${cause}`);
+        return { end: 2 };
+      }
       if (d.json?.done) return { end: 0 };
       return { cur: d.json?.feature?.id ?? null, last: { step: 'next', kind: 'ok' } };
     }
@@ -1493,6 +1727,8 @@ async function execute(ctx, q, f, act, last = null) {
       const held = (d.code === 2 || d.code === 0) && readQueue(ctx).features.find((x) => x.id === f.id)?.state === 'awaiting_human';
       if (!held) { attention(ctx, f.id, f.state, 'hold_failed'); ctx.out(`stopped: ${f.id} could not be parked (${act.kind})`); return { end: 2 }; }
       attention(ctx, f.id, 'awaiting_human', act.kind);
+      // U52: the evaluator holds of this feature, across shas (the driver blocks at the second one).
+      if (act.kind === 'evaluator') update(ctx, f.id, (x) => { x.evaluator_holds = nOk(x.evaluator_holds) + 1; });
       return { cur: null };
     }
     case 'stop':
@@ -1656,7 +1892,8 @@ export function statusFacts(ctx) {
   for (const f of q?.features || []) {
     let caps = null;
     try { caps = featureCaps({ policy: q.policy }, f); } catch { caps = null; }
-    out.features.push({ id: f.id, state: f.state, hold_kind: f.hold_kind ?? null, usage: featureUsage(f), caps });
+    // usage: what the builder caps count (evaluator tokens and turns go to the verification cap, U48); verify_tokens: that cap's.
+    out.features.push({ id: f.id, state: f.state, hold_kind: f.hold_kind ?? null, usage: { ...builderUsage(f), verify_tokens: verifyUsage(f) }, caps });
     out.counts[f.state] = (out.counts[f.state] || 0) + 1;
   }
   let dayCap = null;
@@ -1679,20 +1916,80 @@ export function cmdStatus(ctx) {
   if (s.run?.current) ctx.out(`current: ${s.run.current.feature ? `${s.run.current.feature} ${s.run.current.state}` : 'queue'} -> ${s.run.current.action}`);
   if (s.next_resume) ctx.out(`next resume: ${s.next_resume}`);
   ctx.out(`lock: ${s.lock}${s.stop_requested ? `; stop requested (${s.stop_requested.now ? 'now' : 'graceful'})` : ''}`);
-  for (const f of s.features) ctx.out(`${f.id} ${f.state}${f.hold_kind ? ` (${f.hold_kind})` : ''} tokens ${f.usage.tokens}/${cap(f.caps?.tokens)} turns ${f.usage.turns}/${cap(f.caps?.turns)}`);
+  for (const f of s.features) ctx.out(`${f.id} ${f.state}${f.hold_kind ? ` (${f.hold_kind})` : ''} tokens ${f.usage.tokens}/${cap(f.caps?.tokens)} turns ${f.usage.turns}/${cap(f.caps?.turns)}${f.usage.verify_tokens ? ` verify ${f.usage.verify_tokens}/${cap(f.caps?.verify_tokens)}` : ''}`);
   if (s.day) ctx.out(`day: tokens ${s.day.tokens}/${cap(s.day.cap)}`);
   ctx.out(`attention: ${s.attention}`);
   for (const e of s.errors) ctx.out(`warning: ${e}`);
   return 0;
 }
 
+// ---- evidence (U57) ----------------------------------------------------------------------------------------------------------------
+// factory evidence <ID>: for the feature's latest verdict sha (the queue's, else the one sha dir kept, U18), one line per scenario run:
+// the scenario id, the run, its status (a fixed word: pass, fail, blocked or the fault reason) and the run's dir under
+// FACTORY_HOME/evidence/, with its evidence file names. Never a file's contents (the page text and the reply stay in those files, for
+// the person to open). No lock, no clone.
+const RUN_DIR = /^r([1-9]\d{0,2})$/;
+const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export function cmdEvidence(ctx) {
+  const id = ctx.args.rest[0];
+  if (!FEATURE_ID.test(String(id ?? '')) || ctx.args.rest.length !== 1) refuse('evidence needs one feature id like FEATURE-001', 'run: factory evidence FEATURE-001');
+  const dirOk = (d) => { try { const st = fs.lstatSync(d); return st.isDirectory() && !st.isSymbolicLink(); } catch { return false; } };
+  const ls = (d) => { try { return fs.readdirSync(d).sort(); } catch { return []; } };
+  const root = path.join(ctx.fh, 'evidence', ctx.key, id);
+  let sha = null;
+  try { const f = fs.existsSync(ctx.queueFile) ? readQueue(ctx).features.find((x) => x.id === id) : null; if (f && SHA.test(String(f.verdict_sha)) && dirOk(path.join(root, f.verdict_sha))) sha = f.verdict_sha; } catch { /* the dir listing below */ }
+  if (!sha && dirOk(root)) { const shas = ls(root).filter((n) => SHA.test(n) && dirOk(path.join(root, n))); if (shas.length === 1) [sha] = shas; }
+  if (!sha) refuse(`${id} has no evidence`, 'evidence is kept for the latest verification of a feature with ui scenarios');
+  const word = (w) => (typeof w === 'string' && /^[a-z_]{1,32}$/.test(w) ? w : 'unknown');
+  let n = 0;
+  ctx.out(`${id} evidence at ${sha.slice(0, 7)}`);
+  // Every scenario id the lint accepts (SCEN_ID; final review M8: S-0 and S-01 were skipped before).
+  for (const sc of ls(path.join(root, sha)).filter((x) => SCEN_ID.test(x))) {
+    const runs = ls(path.join(root, sha, sc)).filter((x) => RUN_DIR.test(x)).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
+    for (const r of runs) {
+      const dir = path.join(root, sha, sc, r);
+      if (!dirOk(dir)) continue;
+      let meta = null;
+      try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8')); } catch { meta = null; }
+      const o = meta?.outcome;
+      const status = o && typeof o === 'object' ? (o.status ? word(o.status) : `fault ${word(o.error)}`) : 'unknown';
+      const files = ls(path.join(dir, 'evidence'));
+      const names = files.filter((x) => SAFE_NAME.test(x));
+      const other = files.length - names.length;
+      ctx.out(`${sc} ${r} ${status} ${dir} files: ${names.length ? names.join(', ') : '(none)'}${other ? ` (+${other} other)` : ''}`);
+      n++;
+    }
+  }
+  ctx.out(`runs: ${n}`);
+  return 0;
+}
+
+// ---- browser (U28) -----------------------------------------------------------------------------------------------------------------
+// factory browser --check: the machine self-test of the UI evaluator's browser tools. No repository, no lock, no model. It prints states and
+// fixed problem lines only; on success it saves FACTORY_HOME/probes/browser.json, which `factory run` reads.
+export async function cmdBrowser(ctx) {
+  if (ctx.args.opt.check !== true) refuse('nothing to do', 'run: factory browser --check');
+  ctx.fh = homeDir(ctx.env);
+  const r = await (ctx.deps.browserCheck ?? browserCheck)({ fh: ctx.fh }, ctx.deps.browserSeams ?? {});
+  if (r.ok) {
+    saveBrowserProbe(ctx.fh, { manifestSha: r.manifestSha, version: r.version, now: new Date(ctx.deps.clock.now()) });
+    ctx.out(`browser: ok (mcp ${clean(r.version, 40)})`);
+    return 0;
+  }
+  ctx.out('browser: not ready');
+  for (const p of r.problems) { ctx.out(`problem: ${clean(p.why, 200)}`); ctx.out(`fix: ${clean(p.fix, 600)}`); }
+  return 1;
+}
+
 // ---- entry -------------------------------------------------------------------------------------------------------------------------
 const HELP = `usage: factory scenarios [--only IDS] [--approve ID --by NAME] [--dir D] [--base B]
        factory run [--only IDS] [--limit N] [--continue] [--raise-budget ID[=TOKENS]] [--dir D] [--base B]
        factory stop [--now] [--dir D]       stop the running factory run (graceful: after the current step; --now: also the CI wait)
-       factory status [--json] [--dir D]    run state, features, usage against caps, next resume time, attention`;
-export const COMMANDS = { scenarios: cmdScenarios, run: cmdRun, stop: cmdStop, status: cmdStatus };
-const NO_LOCK = new Set(['stop', 'status']); // they identify the repository but take no lock and never touch the clone
+       factory status [--json] [--dir D]    run state, features, usage against caps, next resume time, attention
+       factory evidence ID [--dir D]        the ui evidence of the feature's latest verification: one line per run (status, dir, file names)
+       factory browser --check              self-test the UI evaluator's browser tools and save the probe (no repository needed)`;
+export const COMMANDS = { scenarios: cmdScenarios, run: cmdRun, stop: cmdStop, status: cmdStatus, evidence: cmdEvidence, browser: cmdBrowser };
+const NO_LOCK = new Set(['stop', 'status', 'evidence']); // they identify the repository but take no lock and never touch the clone
 
 export async function main(argv, deps = {}) {
   let ctx;
@@ -1701,12 +1998,12 @@ export async function main(argv, deps = {}) {
     const { cmd } = ctx.args;
     if (!cmd || cmd === 'help') { ctx.out(HELP); return cmd ? 0 : 1; }
     if (!COMMANDS[cmd]) refuse(`unknown command "${String(cmd).slice(0, 20)}"`, HELP);
-    if (NO_LOCK.has(cmd)) prepareLight(ctx); else prepare(ctx);
+    if (cmd === 'browser') { /* no repository */ } else if (NO_LOCK.has(cmd)) prepareLight(ctx); else prepare(ctx);
     return await COMMANDS[cmd](ctx);
   } catch (e) {
     const out = ctx?.out || ((l) => process.stdout.write(`${l}\n`));
     if (e instanceof Refusal) { out(`refused: ${e.message}`); for (const x of [].concat(e.fix || [])) out(`fix: ${x}`); return 1; }
-    out(`error: ${String(e?.message || e).split('\n')[0].replace(/(?:[A-Za-z]:)?(?:\/[^\s/:'"]+)+\/?/g, '<path>').replace(/[^\s'"]*\/[^\s'"]*/g, '<path>').slice(0, 200)}`);
+    out(`error: ${redactLine(e)}`);
     return 1;
   } finally { try { ctx?.lock?.release(); } catch { /* released on exit */ } }
 }
