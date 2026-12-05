@@ -56,6 +56,7 @@ describe('workflow page inspection integration', () => {
     vi.spyOn(inspector, 'inspectPagesArchitectureAndSchemas').mockResolvedValue({
       linkGraph: { totalPages: 1, orphanPages: [], maxClickDepth: 0, nodes: {} },
       schemas: [],
+    pages: [],
       findings: [inspectionFinding],
       unreachable: [],
     });
@@ -77,6 +78,7 @@ describe('workflow page inspection integration', () => {
     vi.spyOn(inspector, 'inspectPagesArchitectureAndSchemas').mockResolvedValue({
       linkGraph: { totalPages: 1, orphanPages: [], maxClickDepth: 0, nodes: {} },
       schemas: [],
+    pages: [],
       findings: [],
       unreachable: [{ url: 'https://sizetune.com/', reason: 'timeout' }],
     });

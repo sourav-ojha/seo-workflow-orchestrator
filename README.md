@@ -56,6 +56,21 @@ Running `seo audit <site>` executes a sequential end-to-end workflow:
 
 If an optional integration fails or is unconfigured, completed results persist, the run manifest is marked `partial`, the report explicitly notes the incomplete domain, and the process exits with a nonzero code.
 
+### On-page rule pack (runs inside `seo audit <site>`)
+
+The architecture step fetches each page once and evaluates deterministic rules (all `info`/`warning`, tracked through the normal finding lifecycle):
+
+| Rule | Fires when |
+|---|---|
+| `seo.title_length` | title < 20 or > 60 chars (missing titles are reported by SiteOne) |
+| `seo.description_length` | description < 70 or > 160 chars |
+| `seo.canonical_not_self` | canonical differs from the served URL |
+| `http.temporary_redirect` | a 302/303/307 is used; also probes the slashless variant of each trailing-slash URL |
+| `http.redirect_chain` | more than one redirect hop |
+| `sitemap.missing_lastmod` | sitemap entries have no `<lastmod>` |
+| `security.headers_missing` | homepage lacks HSTS, `X-Content-Type-Options` or `Referrer-Policy` |
+| `content.thin` | fewer than 300 words of body text (privacy/terms pages exempt) |
+
 ### Search Console & Deterministic Opportunities (`seo opportunities <site>`)
 
 For a comprehensive walkthrough of Google Cloud setup, one-time vs per-site workflows, and troubleshooting, see the [GSC Integration Guide](docs/gsc-setup-guide.md).

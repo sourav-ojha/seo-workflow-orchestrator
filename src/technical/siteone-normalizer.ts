@@ -12,7 +12,7 @@ export interface TechnicalFinding {
   title: string;
   severity: FindingSeverity;
   status: FindingStatus;
-  source: { tool: 'siteone-crawler'; findingId: string };
+  source: { tool: 'siteone-crawler' | 'page-inspector'; findingId: string };
   url?: string;
   evidence: Record<string, unknown>;
   rawEvidenceRef: string;

@@ -22,6 +22,7 @@ import { redactTokens } from '../search/credentials/redact.js';
 import { CruxAdapter, type CruxQueryResult } from '../performance/crux-adapter.js';
 import { inspectPagesArchitectureAndSchemas } from '../architecture/page-inspector.js';
 import type { LinkGraphReport } from '../architecture/types.js';
+import { ONPAGE_RULE_IDS } from '../technical/onpage-rules.js';
 import type { ParsedSchemaItem } from '../technical/structured-data-types.js';
 import {
   renderConsolidatedMarkdownReport,
@@ -58,8 +59,9 @@ export interface WorkflowResult {
 }
 
 /** Findings produced by the HTML inspection pass (not by SiteOne). Reconciled separately. */
+const INSPECTION_RULE_IDS = new Set<string>(['seo.og_image_missing', ...ONPAGE_RULE_IDS]);
 function isInspectionFinding(finding: TechnicalFinding): boolean {
-  return finding.ruleId.startsWith('seo.schema_') || finding.ruleId === 'seo.og_image_missing';
+  return finding.ruleId.startsWith('seo.schema_') || INSPECTION_RULE_IDS.has(finding.ruleId);
 }
 
 function formatDate(date: Date): string {
@@ -180,6 +182,7 @@ export async function runAuditWorkflow(
         urls,
         origin: site.site.domain,
         siteId: site.site.id,
+        sitemapUrls: site.discovery.sitemap.enabled ? site.discovery.sitemap.urls : [],
       });
       linkGraphReport = inspection.linkGraph;
       schemasList = inspection.schemas;

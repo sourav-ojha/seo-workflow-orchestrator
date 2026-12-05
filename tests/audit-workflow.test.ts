@@ -14,6 +14,7 @@ beforeEach(() => {
   vi.spyOn(inspector, 'inspectPagesArchitectureAndSchemas').mockResolvedValue({
     linkGraph: { totalPages: 0, orphanPages: [], maxClickDepth: 0, nodes: {} },
     schemas: [],
+    pages: [],
     findings: [],
     unreachable: [],
   });
