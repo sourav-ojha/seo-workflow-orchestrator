@@ -49,7 +49,7 @@ pnpm seo report sizetune --format markdown
 Running `seo audit <site>` executes a sequential end-to-end workflow:
 1. **`discover`**: Collects candidate URLs from configured sitemaps and/or `--url-list`, applies include/exclude filters, caps by `maxPages`, and writes `inventory.json`.
 2. **`technical`**: Executes SiteOne Crawler to inspect HTTP status codes, missing tags, canonicals, redirects, and robots directives, writing `technical-findings.json`.
-3. **`performance`**: Executes Unlighthouse headless audits with mobile/desktop strategies, writing lab metric records to `performance.json`.
+3. **`performance`**: Executes Unlighthouse headless audits (mobile by default; run `--type performance --strategy desktop` for desktop), writing lab metric records to `performance.json`.
 4. **`search`**: Queries Google Search Console for search metrics across queries and pages, evaluates 5 deterministic opportunity rules, and writes `search.json` and `opportunities.json`.
 5. **`normalize` & `snapshot`**: Combines data into a unified schema and stores historical snapshot metadata in `snapshot.json`.
 6. **`report`**: Generates consolidated `report.md`, `report.json`, `report.csv`, and `opportunities.csv`.

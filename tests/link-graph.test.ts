@@ -79,23 +79,23 @@ describe('buildLinkGraph', () => {
     expect(graph.orphanPages).not.toContain('https://vulncon.in/about');
 
     // Check homepage node
-    const homeNode = graph.nodes['https://vulncon.in/'];
+    const homeNode = graph.nodes['https://vulncon.in/']!;
     expect(homeNode.clickDepth).toBe(0);
     expect(homeNode.isOrphan).toBe(false);
     expect(homeNode.inlinkCount).toBe(2); // linked from about and events/2027
 
     // Check depth calculation (BFS)
-    const aboutNode = graph.nodes['https://vulncon.in/about'];
+    const aboutNode = graph.nodes['https://vulncon.in/about']!;
     expect(aboutNode.clickDepth).toBe(1);
 
-    const teamNode = graph.nodes['https://vulncon.in/team'];
+    const teamNode = graph.nodes['https://vulncon.in/team']!;
     expect(teamNode.clickDepth).toBe(2); // home (0) -> about (1) -> team (2)
 
-    const event2027Node = graph.nodes['https://vulncon.in/events/2027'];
+    const event2027Node = graph.nodes['https://vulncon.in/events/2027']!;
     expect(event2027Node.clickDepth).toBe(2); // home (0) -> events (1) -> events/2027 (2)
 
     // Check orphan node
-    const orphanNode = graph.nodes['https://vulncon.in/hidden-promo'];
+    const orphanNode = graph.nodes['https://vulncon.in/hidden-promo']!;
     expect(orphanNode.inlinkCount).toBe(0);
     expect(orphanNode.isOrphan).toBe(true);
     expect(orphanNode.clickDepth).toBeNull();

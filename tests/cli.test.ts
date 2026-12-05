@@ -264,7 +264,7 @@ describe('CLI site commands', () => {
       discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 2 },
       storage: { type: 'local', path: '.seo-data' },
       audits: { technical: true, performance: true, searchPerformance: false },
-      integrations: { siteone: { enabled: true }, unlighthouse: { enabled: true, strategy: ['mobile'] } },
+      integrations: { siteone: { enabled: true }, unlighthouse: { enabled: true, strategy: ['mobile'] }, linkGraph: { enabled: false }, structuredData: { enabled: false } },
     }));
     const urlList = join(result.cwd, 'urls.txt');
     await writeFile(urlList, 'https://sample.test/\n');

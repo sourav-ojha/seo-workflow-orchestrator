@@ -1,13 +1,23 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runAuditWorkflow, type WorkflowReporter } from '../src/workflow/runner.js';
 import { SiteOneAdapter } from '../src/technical/siteone-adapter.js';
 import * as perfAdapter from '../src/technical/performance-adapter.js';
+import * as inspector from '../src/architecture/page-inspector.js';
 import type { SiteConfig } from '../src/config/schema.js';
 
 const tempDirs: string[] = [];
+beforeEach(() => {
+  // Never hit the network from workflow unit tests.
+  vi.spyOn(inspector, 'inspectPagesArchitectureAndSchemas').mockResolvedValue({
+    linkGraph: { totalPages: 0, orphanPages: [], maxClickDepth: 0, nodes: {} },
+    schemas: [],
+    findings: [],
+    unreachable: [],
+  });
+});
 afterEach(async () => {
   vi.restoreAllMocks();
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
@@ -84,7 +94,7 @@ describe('Audit Workflow Orchestration', () => {
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
     expect(manifest.status).toBe('complete');
     const stepNames = manifest.steps.map((s: { name: string }) => s.name);
-    expect(stepNames).toEqual(['discover', 'technical', 'performance', 'search', 'normalize', 'snapshot', 'report']);
+    expect(stepNames).toEqual(['discover', 'technical', 'architecture', 'performance', 'search', 'normalize', 'snapshot', 'report']);
     expect(manifest.steps.every((s: { status: string }) => s.status === 'complete')).toBe(true);
 
     // Verify persisted artifacts

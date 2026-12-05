@@ -1,6 +1,8 @@
 name: SEO Audit CI
 
 on:
+  schedule:
+    - cron: '17 5 * * 1' # weekly, Monday 05:17 UTC
   workflow_dispatch:
     inputs:
       site:
@@ -35,6 +37,39 @@ jobs:
       - name: Build orchestrator
         run: pnpm run build
 
+      - name: Run unit tests
+        run: pnpm test
+
+      - name: Install SiteOne crawler
+        run: pnpm setup:tools
+
+      # Restore the previous run's data so finding lifecycle (new/open/resolved),
+      # `seo compare`, and Search Console decline rules have a baseline.
+      - name: Restore audit baseline
+        uses: actions/cache@v4
+        with:
+          path: |
+            .seo-data
+            !.seo-data/**/credentials
+          key: seo-data-${{ github.event.inputs.site || 'sizetune' }}-${{ github.run_id }}
+          restore-keys: |
+            seo-data-${{ github.event.inputs.site || 'sizetune' }}-
+
+      # sites/sizetune.yaml enables Search Console, which reads a stored OAuth token file.
+      # Create the GSC_TOKEN_JSON secret from .seo-data/<site>/credentials/gsc-oauth.json.
+      - name: Restore Search Console credentials
+        env:
+          GSC_TOKEN_JSON: ${{ secrets.GSC_TOKEN_JSON }}
+        run: |
+          SITE_ID="${{ github.event.inputs.site || 'sizetune' }}"
+          if [ -z "${GSC_TOKEN_JSON}" ]; then
+            echo "::error::GSC_TOKEN_JSON secret is not set; the Search Console step would fail."
+            exit 1
+          fi
+          mkdir -p ".seo-data/${SITE_ID}/credentials"
+          umask 077
+          printf '%s' "${GSC_TOKEN_JSON}" > ".seo-data/${SITE_ID}/credentials/gsc-oauth.json"
+
       - name: Mask credentials
         run: |
           if [ -n "${{ secrets.GOOGLE_CLIENT_ID }}" ]; then
@@ -59,8 +94,14 @@ jobs:
         if: always()
         with:
           name: seo-audit-data
-          path: .seo-data/
+          path: |
+            .seo-data/
+            !.seo-data/**/credentials/**
           retention-days: 30
+
+      - name: Remove credentials
+        if: always()
+        run: rm -rf .seo-data/*/credentials
 
       - name: Publish failure manifest
         if: failure()

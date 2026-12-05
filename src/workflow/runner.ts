@@ -20,7 +20,8 @@ import { detectOpportunities } from '../search/opportunities/rules.js';
 import type { Opportunity } from '../search/opportunities/types.js';
 import { redactTokens } from '../search/credentials/redact.js';
 import { CruxAdapter, type CruxQueryResult } from '../performance/crux-adapter.js';
-import { inspectPagesArchitectureAndSchemas, type LinkGraphReport } from '../architecture/page-inspector.js';
+import { inspectPagesArchitectureAndSchemas } from '../architecture/page-inspector.js';
+import type { LinkGraphReport } from '../architecture/types.js';
 import type { ParsedSchemaItem } from '../technical/structured-data-types.js';
 import {
   renderConsolidatedMarkdownReport,
@@ -30,7 +31,7 @@ import {
 import { renderCsvReport } from '../technical/reports.js';
 
 export interface WorkflowReporter {
-  onProgress?: (step: 'discover' | 'technical' | 'performance' | 'search', message: string) => void;
+  onProgress?: (step: 'discover' | 'technical' | 'architecture' | 'performance' | 'search', message: string) => void;
   onLog?: (source: 'siteone' | 'unlighthouse' | 'search' | 'discovery', chunk: string) => void;
 }
 
@@ -54,6 +55,11 @@ export interface WorkflowResult {
   crux?: CruxQueryResult;
   linkGraph?: LinkGraphReport;
   schemas?: ParsedSchemaItem[];
+}
+
+/** Findings produced by the HTML inspection pass (not by SiteOne). Reconciled separately. */
+function isInspectionFinding(finding: TechnicalFinding): boolean {
+  return finding.ruleId.startsWith('seo.schema_') || finding.ruleId === 'seo.og_image_missing';
 }
 
 function formatDate(date: Date): string {
@@ -80,6 +86,9 @@ export async function runAuditWorkflow(
   let cruxResult: CruxQueryResult | undefined;
   let linkGraphReport: LinkGraphReport | undefined;
   let schemasList: ParsedSchemaItem[] = [];
+  const previousFindings = await readFindings(site);
+  let technicalProduced = false;
+  let inspectionFindings: TechnicalFinding[] | undefined;
 
   // Step 1: Discovery
   let urls: string[] = [];
@@ -142,12 +151,11 @@ export async function runAuditWorkflow(
           onLog: reporter?.onLog ? (chunk) => reporter.onLog!('siteone', chunk) : undefined,
         });
         const normalized = normalizeSiteOneReport(toolResult.report, site.site.domain, join('runs', run.manifest.runId, 'raw', 'siteone.json'));
-        const previous = await readFindings(site);
+        const previous = previousFindings.filter((f) => !isInspectionFinding(f));
         technicalFindings = reconcileFindings(previous, normalized.findings, { auditedUrls: urls, completeSite: true });
         steps.push({ name: 'technical', status: 'complete', itemCount: technicalFindings.length });
       }
-      await store.writeArtifact(run, 'technical-findings.json', { schemaVersion: 1, findings: technicalFindings });
-      await store.writeFindings(site.site.id, technicalFindings);
+      technicalProduced = true;
       if (technicalStatus === 'partial') {
         reporter?.onProgress?.('technical', `⚠ SiteOne crawl completed with partial results (${technicalFindings.length} findings)`);
       } else {
@@ -166,7 +174,7 @@ export async function runAuditWorkflow(
   }
 
   // Step 2b: Architecture & Structured Data (JSON-LD) Validation
-  if (site.integrations?.linkGraph?.enabled !== false || site.integrations?.structuredData?.enabled !== false) {
+  if (site.audits?.technical !== false && (site.integrations?.linkGraph?.enabled !== false || site.integrations?.structuredData?.enabled !== false)) {
     try {
       const inspection = await inspectPagesArchitectureAndSchemas({
         urls,
@@ -176,16 +184,40 @@ export async function runAuditWorkflow(
       linkGraphReport = inspection.linkGraph;
       schemasList = inspection.schemas;
       await store.writeArtifact(run, 'links.json', linkGraphReport);
-      if (inspection.findings.length > 0) {
-        technicalFindings = [...technicalFindings, ...inspection.findings];
-        await store.writeArtifact(run, 'technical-findings.json', { schemaVersion: 1, findings: technicalFindings });
-        await store.writeFindings(site.site.id, technicalFindings);
+      const reachableUrls = urls.filter((u) => !inspection.unreachable.some((p) => p.url === u));
+      inspectionFindings = reconcileFindings(
+        previousFindings.filter(isInspectionFinding),
+        inspection.findings,
+        { auditedUrls: reachableUrls, completeSite: inspection.unreachable.length === 0 },
+      );
+      if (inspection.unreachable.length > 0) {
+        const detail = inspection.unreachable.slice(0, 5).map((p) => `${p.url} (${p.reason})`).join('; ');
+        steps.push({ name: 'architecture', status: 'partial', itemCount: inspection.findings.length, error: `${inspection.unreachable.length} page(s) unreachable: ${detail}` });
+        incompleteDomains.push('architecture');
+        reporter?.onProgress?.('architecture', `⚠ Architecture & schemas analyzed with ${inspection.unreachable.length} unreachable page(s); link graph may be incomplete`);
+      } else {
+        steps.push({ name: 'architecture', status: 'complete', itemCount: inspection.findings.length });
+        reporter?.onProgress?.('architecture', `✔ Architecture & schemas analyzed (${linkGraphReport.orphanPages.length} orphans, ${schemasList.length} schemas)`);
       }
-      reporter?.onProgress?.('architecture', `✔ Architecture & schemas analyzed (${linkGraphReport.orphanPages.length} orphans, ${schemasList.length} schemas)`);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      reporter?.onProgress?.('architecture', `⚠ Architecture & schema inspection skipped: ${message}`);
+      steps.push({ name: 'architecture', status: 'failed', error: message });
+      incompleteDomains.push('architecture');
+      errors.architecture = message;
+      reporter?.onProgress?.('architecture', `⚠ Architecture & schema inspection failed: ${message}`);
     }
+  } else {
+    steps.push({ name: 'architecture', status: 'skipped' });
+  }
+
+  // Persist findings once: SiteOne findings and inspection findings are reconciled independently
+  // so neither pass can resolve or duplicate the other's findings.
+  if (technicalProduced || inspectionFindings) {
+    const siteOnePart = technicalProduced ? technicalFindings : previousFindings.filter((f) => !isInspectionFinding(f));
+    const inspectionPart = inspectionFindings ?? previousFindings.filter(isInspectionFinding);
+    if (inspectionFindings) technicalFindings = [...technicalFindings, ...inspectionFindings];
+    await store.writeArtifact(run, 'technical-findings.json', { schemaVersion: 1, findings: technicalFindings });
+    await store.writeFindings(site.site.id, [...siteOnePart, ...inspectionPart].sort((x, y) => x.id.localeCompare(y.id)));
   }
 
   // Step 3: Performance (Lab)
@@ -197,6 +229,9 @@ export async function runAuditWorkflow(
         ? 'desktop'
         : 'mobile';
     let perfConfigFingerprint = `${perfStrategy}-${site.discovery.maxPages}`;
+    if (Array.isArray(configuredStrategies) && configuredStrategies.length > 1) {
+      reporter?.onProgress?.('performance', `ℹ Multiple strategies configured (${configuredStrategies.join(', ')}); the full audit runs ${perfStrategy} only. Run 'seo audit ${site.site.id} --type performance --strategy desktop' for the other.`);
+    }
     reporter?.onProgress?.('performance', `[3/4] Running Unlighthouse performance audit (${perfStrategy})...`);
     try {
       let perfStatus: 'complete' | 'partial' = 'complete';
@@ -268,10 +303,14 @@ export async function runAuditWorkflow(
         formFactor: site.integrations.crux.formFactor ?? 'ALL_FORM_FACTORS',
       });
       await store.writeArtifact(run, 'crux.json', cruxResult);
+      steps.push({ name: 'crux', status: 'complete' });
       reporter?.onProgress?.('performance', `✔ CrUX field data evaluated (${cruxResult.status})`);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      reporter?.onProgress?.('performance', `⚠ CrUX field data query skipped: ${message}`);
+      steps.push({ name: 'crux', status: 'failed', error: message });
+      incompleteDomains.push('crux');
+      errors.crux = message;
+      reporter?.onProgress?.('performance', `⚠ CrUX field data query failed: ${message}`);
     }
   }
 
