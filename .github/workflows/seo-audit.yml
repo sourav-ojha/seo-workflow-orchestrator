@@ -140,7 +140,7 @@ jobs:
 
       # Saved even when the audit was partial so the next run has a baseline for finding lifecycle.
       - name: Save audit baseline
-        if: always()
+        if: always() && steps.baseline.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: |
