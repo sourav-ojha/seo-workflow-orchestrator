@@ -2,6 +2,7 @@ import type { TechnicalFinding } from '../technical/siteone-normalizer.js';
 import type { LabMetricRecord } from '../technical/performance-normalizer.js';
 import type { SearchMetricsSnapshot } from '../search/normalizer/types.js';
 import type { Opportunity } from '../search/opportunities/types.js';
+import type { PageCluster } from '../search/clusters.js';
 import type { CruxQueryResult } from '../performance/crux-types.js';
 import type { LinkGraphReport } from '../architecture/types.js';
 import type { ParsedSchemaItem } from '../technical/structured-data-types.js';
@@ -19,6 +20,7 @@ export interface ConsolidatedReportData {
   performanceMetrics: LabMetricRecord[];
   searchSnapshot?: SearchMetricsSnapshot;
   opportunities: Opportunity[];
+  clusters?: PageCluster[];
   crux?: CruxQueryResult;
   linkGraph?: LinkGraphReport;
   schemas?: ParsedSchemaItem[];
@@ -27,6 +29,23 @@ export interface ConsolidatedReportData {
 function csvEscape(val: unknown): string {
   const str = typeof val === 'string' ? val : JSON.stringify(val ?? '');
   return `"${str.replaceAll('"', '""')}"`;
+}
+
+function alignmentNote(a: PageCluster['queries'][number]['alignment']): string {
+  if (!a) return '';
+  if (a.inTitle) return 'title ok';
+  return `title lacks: ${a.missingInTitle.join(', ') || 'phrase'}${a.inH1 === false ? '; H1 lacks it too' : ''}`;
+}
+
+/** Non-brand queries grouped under the page that earns their impressions. */
+export function renderClustersMarkdown(clusters: PageCluster[], limit = 8): string[] {
+  const lines: string[] = ['### Page query clusters (non-brand)', '| Page | Impr. | Best pos. | Est. gain | Leading queries (title check) |', '|---|---|---|---|---|'];
+  for (const c of clusters.slice(0, limit)) {
+    const qs = c.queries.slice(0, 4).map((q) => `${q.query} (${q.impressions}${q.alignment ? `; ${alignmentNote(q.alignment)}` : ''})`).join('<br>');
+    lines.push(`| ${c.page} | ${c.impressions} | ${c.bestPosition} | +${c.estimatedClickGain} | ${qs} |`);
+  }
+  lines.push('');
+  return lines;
 }
 
 const TECHNICAL_ACTIONS: Record<string, string> = {
@@ -217,13 +236,17 @@ export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): 
       lines.push('|---|---|---|---|---|');
       const topQueries = [...data.searchSnapshot.byQuery]
         .filter((q) => q.measured)
-        .sort((a, b) => (b.clicks ?? 0) - (a.clicks ?? 0))
+        .sort((a, b) => (b.clicks ?? 0) - (a.clicks ?? 0) || (b.impressions ?? 0) - (a.impressions ?? 0))
         .slice(0, 10);
       for (const q of topQueries) {
         lines.push(`| ${q.query} | ${q.clicks ?? 0} | ${q.impressions ?? 0} | ${((q.ctr ?? 0) * 100).toFixed(2)}% | ${q.position?.toFixed(1) ?? '-'} |`);
       }
       lines.push('');
     }
+  }
+
+  if (data.clusters?.length) {
+    lines.push(...renderClustersMarkdown(data.clusters, 8));
   }
 
   // Consolidated Action Plan

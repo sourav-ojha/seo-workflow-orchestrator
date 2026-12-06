@@ -23,6 +23,8 @@ import { CruxAdapter, type CruxQueryResult } from '../performance/crux-adapter.j
 import { inspectPagesArchitectureAndSchemas } from '../architecture/page-inspector.js';
 import type { LinkGraphReport } from '../architecture/types.js';
 import { ONPAGE_RULE_IDS } from '../technical/onpage-rules.js';
+import { buildClusters, attachAlignment, type PageCluster } from '../search/clusters.js';
+import { fetchPageTextFacts } from '../search/page-facts.js';
 import { inspectUrls, indexingFindings, isIndexingFinding } from '../search/inspection/url-inspection.js';
 import type { ParsedSchemaItem } from '../technical/structured-data-types.js';
 import {
@@ -93,6 +95,7 @@ export async function runAuditWorkflow(
   let technicalProduced = false;
   let inspectionFindings: TechnicalFinding[] | undefined;
   let persistedFindings: TechnicalFinding[] = previousFindings;
+  let clusters: PageCluster[] = [];
 
   // Step 1: Discovery
   let urls: string[] = [];
@@ -431,6 +434,16 @@ export async function runAuditWorkflow(
         });
         steps.push({ name: 'search', status: 'complete', itemCount: opportunities.length });
 
+        // Query clusters per page, with a check of whether each page's own text uses the searched words.
+        clusters = buildClusters(searchSnapshot, { brandTerms: site.search?.brandTerms ?? [], ctrCurve: site.search?.ctrCurve });
+        try {
+          const facts = await fetchPageTextFacts(clusters.slice(0, 10).map((c) => c.page));
+          attachAlignment(clusters, facts);
+        } catch {
+          // alignment is optional context
+        }
+        await store.writeArtifact(run, 'clusters.json', { schemaVersion: 1, clusters });
+
         // Per-URL indexing status. Non-fatal: a failure here must not hide the search results.
         if (site.integrations.searchConsole.inspection?.enabled !== false) {
           try {
@@ -518,6 +531,7 @@ export async function runAuditWorkflow(
     performanceMetrics: performanceRecords,
     searchSnapshot,
     opportunities,
+    clusters,
     crux: cruxResult,
     linkGraph: linkGraphReport,
     schemas: schemasList,

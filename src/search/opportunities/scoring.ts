@@ -20,3 +20,9 @@ export const STRIKING_TARGET_POSITION = 5;
 export function estimateClickGain(impressions: number, currentCtr: number, targetCtr: number): number {
   return Math.max(0, Math.round(impressions * (targetCtr - currentCtr) * 10) / 10);
 }
+
+/** Gain from moving a query to a top-5 slot (or one rank up if it already ranks above 5). */
+export function strikingGain(impressions: number, ctr: number, position: number, curve?: readonly number[]): number {
+  const target = Math.max(1, Math.min(STRIKING_TARGET_POSITION, Math.floor(position) - 1));
+  return estimateClickGain(impressions, ctr, expectedCtr(target, curve));
+}
