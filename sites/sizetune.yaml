@@ -25,7 +25,7 @@ search:
   windowDays: 90
   opportunities:
     highImpressionsLowCtr: { minImpressions: 30 }
-    strikingDistance: { minImpressions: 10 }
+    strikingDistance: { minImpressions: 4 }
     highImpressionsLowClicks: { minImpressions: 100 }
     cannibalizationCandidate: { minQueryImpressions: 30 }
 audits:
