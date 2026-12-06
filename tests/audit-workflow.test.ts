@@ -275,7 +275,7 @@ describe('Audit Workflow Orchestration', () => {
       options.onLog?.('crawling url...');
       return {
         version: '9.1.0',
-        report: { crawler: {}, results: [], summary: { items: [] }, tables: {} },
+        report: { crawler: {}, results: [{ url: 'https://sizetune.com/' }], summary: { items: [] }, tables: {} },
         rawReportPath: join(options.outputDir, 'raw', 'siteone.json'),
       };
     });

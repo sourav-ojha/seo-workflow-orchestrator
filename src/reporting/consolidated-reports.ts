@@ -29,6 +29,38 @@ function csvEscape(val: unknown): string {
   return `"${str.replaceAll('"', '""')}"`;
 }
 
+const TECHNICAL_ACTIONS: Record<string, string> = {
+  'http.temporary_redirect': 'Change the redirect to a permanent 301/308 at the host or framework level; verify with `curl -sI <url>`.',
+  'http.redirect_chain': 'Point links, sitemap and the first redirect straight at the final URL so there is one hop.',
+  'http.redirect': 'Update internal links and the sitemap to the final URL so users and crawlers skip the redirect.',
+  'http.not_found': 'Restore the page, 301 it to the closest replacement, or remove internal links and sitemap entries pointing to it.',
+  'http.status_error': 'Fix the server error for this URL, then re-run the audit to confirm a 200.',
+  'http.request_failed': 'Check the URL is reachable from outside (DNS, TLS, firewall, bot protection) and re-run.',
+  'seo.canonical_not_self': 'Make the canonical tag point to the URL actually served, or fix the redirect that changes it.',
+  'seo.canonical_missing': 'Add a self-referencing <link rel="canonical"> to the page head.',
+  'seo.canonical_mismatch': 'Point the canonical at the same host as the page; check for staging or www/non-www leaks.',
+  'seo.title_length': 'Rewrite the title to roughly 20–60 characters with the primary phrase near the start.',
+  'seo.title_missing': 'Add a unique <title> that names the page topic.',
+  'seo.title_duplicate': 'Give each page its own title; find the template default that repeats.',
+  'seo.description_length': 'Rewrite the meta description to roughly 70–160 characters that sells the click.',
+  'seo.meta_description_missing': 'Add a unique meta description (70–160 characters).',
+  'seo.meta_description_duplicate': 'Write a distinct description per page; find the template default that repeats.',
+  'seo.heading_structure': 'Use exactly one H1 and keep heading levels in order.',
+  'seo.noindex': 'Remove noindex if the page should rank; otherwise drop it from the sitemap.',
+  'seo.robots_disallowed': 'Allow the path in robots.txt if it should be indexed.',
+  'seo.og_image_missing': 'Add og:image (1200×630) so shared links render a preview.',
+  'seo.schema_malformed': 'Fix the JSON-LD syntax; validate in the Rich Results Test.',
+  'seo.schema_missing_required': 'Add the missing required properties to the structured data.',
+  'sitemap.missing_lastmod': 'Emit <lastmod> per URL from the real content change date, not the build time.',
+  'security.headers_missing': 'Add the missing response headers at the host or CDN (HSTS, X-Content-Type-Options, Referrer-Policy).',
+  'security.tls_unsafe_protocol': 'Disable TLS 1.0/1.1 at the host or CDN.',
+  'content.thin': 'Expand the page with useful, specific content (aim above 300 words) or merge it into a stronger page.',
+};
+
+export function technicalAction(ruleId: string, rawEvidenceRef: string): string {
+  return TECHNICAL_ACTIONS[ruleId] ?? `Review ${ruleId}: inspect raw evidence ${rawEvidenceRef}.`;
+}
+
 export function renderOpportunitiesCsvReport(opportunities: Opportunity[]): string {
   const header = ['id', 'ruleId', 'category', 'title', 'target', 'confidence', 'isCandidate', 'explanation', 'suggestedAction'];
   const rows = opportunities.map((opp) => {
@@ -213,7 +245,7 @@ export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): 
       impact: f.severity === 'critical' ? 'High' : f.severity === 'warning' ? 'Medium' : 'Low',
       effort: 'Low',
       target: f.url ?? 'Site-wide',
-      recommendedAction: `Resolve technical issue (${f.ruleId}): inspect raw evidence ${f.rawEvidenceRef}.`,
+      recommendedAction: technicalAction(f.ruleId, f.rawEvidenceRef),
     });
   }
 
@@ -258,7 +290,7 @@ export function renderConsolidatedJsonReport(data: ConsolidatedReportData): stri
       category: 'technical',
       title: f.title,
       target: f.url ?? 'site-wide',
-      recommendedAction: `Resolve ${f.ruleId}`,
+      recommendedAction: technicalAction(f.ruleId, f.rawEvidenceRef),
     })),
     ...data.opportunities.filter((o) => !o.isBrand).map((o) => ({
       priority: o.confidence === 'high' ? 'high' : 'medium',

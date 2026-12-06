@@ -94,6 +94,7 @@ export async function runAuditWorkflow(
 
   // Step 1: Discovery
   let urls: string[] = [];
+  let completeSitemapScope = false;
   reporter?.onProgress?.('discover', `[1/4] Discovering in-scope URLs for ${site.site.id}...`);
   try {
     if (customRunners?.discoveryFn) {
@@ -105,6 +106,13 @@ export async function runAuditWorkflow(
           ? await discoverFromSitemaps(site.discovery.sitemap.urls, site.site.domain, site.discovery.maxPages, site.discovery.include, site.discovery.exclude)
           : [];
       urls = applyUrlFilters([...new Set(candidates.map((c) => c.url))], site.discovery.include, site.discovery.exclude).slice(0, site.discovery.maxPages);
+      // Absence of a finding may only resolve site-wide findings when the whole sitemap was in scope.
+      completeSitemapScope = !urlListPath
+        && site.discovery.sitemap.enabled
+        && site.discovery.include.length === 0
+        && site.discovery.exclude.length === 0
+        && candidates.length < site.discovery.maxPages
+        && urls.length === candidates.length;
     }
 
     if (!urls.length) {
@@ -154,8 +162,15 @@ export async function runAuditWorkflow(
         });
         const normalized = normalizeSiteOneReport(toolResult.report, site.site.domain, join('runs', run.manifest.runId, 'raw', 'siteone.json'));
         const previous = previousFindings.filter((f) => !isInspectionFinding(f));
-        technicalFindings = reconcileFindings(previous, normalized.findings, { auditedUrls: urls, completeSite: true });
-        steps.push({ name: 'technical', status: 'complete', itemCount: technicalFindings.length });
+        const visited = new Set((toolResult.report.results as { url?: unknown }[]).map((item) => item?.url).filter((u): u is string => typeof u === 'string').map((u) => {
+          try { return new URL(u).toString(); } catch { return ''; }
+        }));
+        const auditedUrls = urls.filter((u) => visited.has(u));
+        const crawlComplete = auditedUrls.length === urls.length;
+        technicalFindings = reconcileFindings(previous, normalized.findings, { auditedUrls, completeSite: crawlComplete && completeSitemapScope });
+        technicalStatus = crawlComplete ? 'complete' : 'partial';
+        if (!crawlComplete) incompleteDomains.push('technical');
+        steps.push({ name: 'technical', status: technicalStatus, itemCount: technicalFindings.length, ...(crawlComplete ? {} : { error: 'SiteOne did not return results for every requested URL; lifecycle resolution was withheld.' }) });
       }
       technicalProduced = true;
       if (technicalStatus === 'partial') {
@@ -453,7 +468,11 @@ export async function runAuditWorkflow(
   steps.push({ name: 'snapshot', status: 'complete' });
 
   // Step 7: Report
-  const finalStatus: 'complete' | 'partial' | 'failed' = incompleteDomains.length ? 'partial' : 'complete';
+  const attempted = steps.filter((step) => !['discover', 'crux', 'normalize', 'snapshot', 'report'].includes(step.name) && step.status !== 'skipped');
+  // Every domain that ran failed: report a failed run, not a partial one.
+  const finalStatus: 'complete' | 'partial' | 'failed' = attempted.length > 0 && attempted.every((step) => step.status === 'failed')
+    ? 'failed'
+    : incompleteDomains.length ? 'partial' : 'complete';
   const reportData = {
     site: { id: site.site.id, name: site.site.name, domain: site.site.domain },
     runId: run.manifest.runId,
