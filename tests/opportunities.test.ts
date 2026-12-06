@@ -271,6 +271,35 @@ describe('Phase 2: brand terms and per-site thresholds', () => {
     expect(opps[0]?.isBrand).toBe(true);
   });
 
+  it('subtracts brand impressions before flagging high-impression low-click pages', () => {
+    const page = (p: string, impressions: number, clicks = 0) => ({
+      page: p, clicks, impressions, ctr: clicks / impressions, position: 4, dataKind: 'search' as const, dataState: 'final' as const, measured: true,
+    });
+    const snap = createMockSnapshot({
+      byPage: [page('https://sizetune.com/about/', 406), page('https://sizetune.com/tools/', 600)],
+      byQueryAndPage: [
+        row('sizetune', 'https://sizetune.com/about/', 401, 0),
+        row('about sizetune', 'https://sizetune.com/about/', 3, 0),
+        row('image tools', 'https://sizetune.com/tools/', 600, 0),
+      ],
+    });
+    const opts = { brandTerms: ['sizetune'] };
+    const pages = (o?: typeof opts) => detectOpportunities(snap, undefined, { highImpressionsLowClicks: { minImpressions: 100 } }, o).filter((x) => x.ruleId === 'high-impressions-low-clicks');
+    // without brand terms both pages fire; with them /about/ drops out (2 non-brand impressions left)
+    expect(pages().map((o) => o.target.page).sort()).toEqual(['https://sizetune.com/about/', 'https://sizetune.com/tools/']);
+    expect(pages(opts).map((o) => o.target.page)).toEqual(['https://sizetune.com/tools/']);
+  });
+
+  it('reports non-brand impressions and the excluded brand amount for a page that still qualifies', () => {
+    const snap = createMockSnapshot({
+      byPage: [{ page: 'https://sizetune.com/tools/', clicks: 0, impressions: 700, ctr: 0, position: 4, dataKind: 'search', dataState: 'final', measured: true }],
+      byQueryAndPage: [row('sizetune', 'https://sizetune.com/tools/', 200, 0), row('image tools', 'https://sizetune.com/tools/', 500, 0)],
+    });
+    const [opp] = detectOpportunities(snap, undefined, { highImpressionsLowClicks: { minImpressions: 100 } }, { brandTerms: ['sizetune'] }).filter((x) => x.ruleId === 'high-impressions-low-clicks');
+    expect(opp?.inputs.impressions).toBe(500);
+    expect(opp?.inputs.brandImpressionsExcluded).toBe(200);
+  });
+
   it('lets per-site overrides lower thresholds and marks sub-default matches low confidence', () => {
     const snap = createMockSnapshot({
       byQuery: [{ query: 'small q', clicks: 0, impressions: 40, ctr: 0, position: 8, dataKind: 'search', dataState: 'final', measured: true }],

@@ -253,12 +253,29 @@ export function detectOpportunities(
     }
   }
 
-  // Rule 4: High impressions, low clicks pages
+  // Rule 4: High impressions, low clicks pages.
+  // Brand queries put sitelinks (/about/, /tools/...) in front of users without any intent to click them,
+  // so brand traffic is subtracted from each page before thresholds are applied.
+  const brandByPage = new Map<string, { impressions: number; clicks: number }>();
+  if (brandTerms.length) {
+    for (const row of current.byQueryAndPage) {
+      if (!row.measured || !row.page || row.impressions === null || row.clicks === null || !isBrandQuery(row.query)) continue;
+      const acc = brandByPage.get(row.page) ?? { impressions: 0, clicks: 0 };
+      acc.impressions += row.impressions;
+      acc.clicks += row.clicks;
+      brandByPage.set(row.page, acc);
+    }
+  }
   for (const item of current.byPage) {
     if (!item.measured || !item.page || item.impressions === null || item.clicks === null) continue;
+    const brand = brandByPage.get(item.page) ?? { impressions: 0, clicks: 0 };
+    const impressions = Math.max(0, item.impressions - brand.impressions);
+    const clicks = Math.max(0, item.clicks - brand.clicks);
+    const ctr = impressions > 0 ? clicks / impressions : 0;
     const { minImpressions, maxClicks } = config.highImpressionsLowClicks;
-    if (item.impressions >= minImpressions && item.clicks <= maxClicks) {
-      const confidence = item.impressions >= minImpressions * 2 ? 'high' : 'medium';
+    if (impressions >= minImpressions && clicks <= maxClicks) {
+      const confidence = impressions >= minImpressions * 2 ? 'high' : 'medium';
+      const brandNote = brand.impressions > 0 ? ` (non-brand; ${brand.impressions} brand impressions excluded)` : '';
       opportunities.push({
         id: generateId('high-impressions-low-clicks', item.page),
         ruleId: 'high-impressions-low-clicks',
@@ -266,14 +283,15 @@ export function detectOpportunities(
         title: `High impression, low click page: ${item.page}`,
         target: { page: item.page },
         inputs: {
-          impressions: item.impressions,
-          clicks: item.clicks,
-          ctr: Number((item.ctr ?? 0).toFixed(4)),
+          impressions,
+          clicks,
+          ctr: Number(ctr.toFixed(4)),
+          ...(brand.impressions > 0 ? { brandImpressionsExcluded: brand.impressions } : {}),
         },
         thresholds: { minImpressions, maxClicks },
         confidence,
         isCandidate: false,
-        explanation: `Page '${item.page}' generated ${item.impressions} impressions but only ${item.clicks} clicks (CTR ${((item.ctr ?? 0) * 100).toFixed(2)}%). High visibility with low traffic indicates poor snippet appeal or search intent mismatch.`,
+        explanation: `Page '${item.page}' generated ${impressions} impressions${brandNote} but only ${clicks} clicks (CTR ${(ctr * 100).toFixed(2)}%). High visibility with low traffic indicates poor snippet appeal or search intent mismatch.`,
         suggestedAction: 'Audit page title, meta description, and primary search intent to make search snippets more compelling.',
       });
     }

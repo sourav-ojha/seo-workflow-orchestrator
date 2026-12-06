@@ -83,7 +83,7 @@ export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): 
     `- Technical Issues: ${data.technicalFindings.length} (${data.technicalFindings.filter((f) => f.severity === 'critical').length} critical, ${data.technicalFindings.filter((f) => f.severity === 'warning').length} warning, ${data.technicalFindings.filter((f) => f.severity === 'info').length} info)`,
     `- Lab Performance Routes Audited: ${data.performanceMetrics.length}`,
     `- Search Performance: ${data.searchSnapshot ? `${data.searchSnapshot.totals.clicks} clicks, ${data.searchSnapshot.totals.impressions} impressions, ${(data.searchSnapshot.totals.ctr * 100).toFixed(2)}% CTR` : 'Not configured or skipped'}`,
-    `- Actionable Opportunities Identified: ${data.opportunities.length}`,
+    `- Actionable Opportunities Identified: ${data.opportunities.filter((o) => !o.isBrand).length}${data.opportunities.some((o) => o.isBrand) ? ` (+${data.opportunities.filter((o) => o.isBrand).length} brand, informational)` : ''}`,
     ''
   );
 
@@ -217,8 +217,8 @@ export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): 
     });
   }
 
-  // Add search opportunities
-  for (const opp of data.opportunities) {
+  // Add search opportunities (brand queries are informational, never action items)
+  for (const opp of data.opportunities.filter((o) => !o.isBrand)) {
     const target = opp.target.query
       ? `Query: '${opp.target.query}'`
       : opp.target.page
@@ -260,7 +260,7 @@ export function renderConsolidatedJsonReport(data: ConsolidatedReportData): stri
       target: f.url ?? 'site-wide',
       recommendedAction: `Resolve ${f.ruleId}`,
     })),
-    ...data.opportunities.map((o) => ({
+    ...data.opportunities.filter((o) => !o.isBrand).map((o) => ({
       priority: o.confidence === 'high' ? 'high' : 'medium',
       category: 'search',
       title: o.title,
@@ -280,7 +280,8 @@ export function renderConsolidatedJsonReport(data: ConsolidatedReportData): stri
       auditedCount: data.auditedCount,
       technicalFindingsCount: data.technicalFindings.length,
       performanceMetricsCount: data.performanceMetrics.length,
-      opportunitiesCount: data.opportunities.length,
+      opportunitiesCount: data.opportunities.filter((o) => !o.isBrand).length,
+      brandOpportunitiesCount: data.opportunities.filter((o) => o.isBrand).length,
       incompleteDomains: data.incompleteDomains,
     },
     technical: data.technicalFindings,
