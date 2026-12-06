@@ -20,6 +20,8 @@ export interface QueryAlignment {
 }
 export interface PageTextFacts { title: string | null; h1: string | null; description: string | null }
 
+const MAX_GAIN_POSITION = 40;
+
 function isBrand(query: string, brandTerms: string[]): boolean {
   const q = query.toLowerCase();
   return brandTerms.some((t) => t && q.includes(t.toLowerCase()));
@@ -33,7 +35,7 @@ export function buildClusters(snapshot: SearchMetricsSnapshot, options: { brandT
   const brandTerms = options.brandTerms ?? [];
   const byQuery = new Map<string, { page: string; impressions: number; clicks: number; position: number }[]>();
   for (const row of snapshot.byQueryAndPage) {
-    if (!row.measured || !row.query || !row.page || row.impressions === null || row.clicks === null || row.position === null) continue;
+    if (!row.measured || !row.query || !row.page || row.impressions === null || row.clicks === null || row.position === null || row.position <= 0) continue;
     if (isBrand(row.query, brandTerms)) continue;
     const list = byQuery.get(row.query) ?? [];
     list.push({ page: row.page, impressions: row.impressions, clicks: row.clicks, position: row.position });
@@ -50,7 +52,8 @@ export function buildClusters(snapshot: SearchMetricsSnapshot, options: { brandT
     cluster.impressions += totalImpressions;
     cluster.clicks += totalClicks;
     cluster.bestPosition = Math.min(cluster.bestPosition, primary.position);
-    cluster.estimatedClickGain += strikingGain(totalImpressions, totalClicks / Math.max(1, totalImpressions), weightedPosition, options.ctrCurve);
+    // Queries deeper than page 4 are noise for planning, so they add no estimated gain.
+    if (weightedPosition <= MAX_GAIN_POSITION) cluster.estimatedClickGain += strikingGain(totalImpressions, totalClicks / Math.max(1, totalImpressions), weightedPosition, options.ctrCurve);
     cluster.queries.push({ query, impressions: totalImpressions, clicks: totalClicks, position: Number(weightedPosition.toFixed(1)) });
     clusters.set(primary.page, cluster);
   }
@@ -69,16 +72,27 @@ export function buildClusters(snapshot: SearchMetricsSnapshot, options: { brandT
 const STOP = new Set(['a', 'an', 'the', 'for', 'to', 'of', 'in', 'on', 'and', 'or', 'with', 'free', 'online', 'how', 'my', 'your', 'best']);
 
 function normalizeText(text: string): string {
-  return text.toLowerCase().replace(/(\d)\s+(kb|mb|px)\b/g, '$1$2').replace(/[^a-z0-9]+/g, ' ').trim();
+  return text
+    .normalize('NFKD').replace(/\p{M}+/gu, '') // café -> cafe
+    .toLowerCase()
+    .replace(/(\d)\s+(kb|mb|px)\b/g, '$1$2')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
 }
-/** Light suffix stripper so resize/resizer/resizing and image/images compare equal. */
+/** Light suffix stripper so resize/resizer, image/images, size/sizes and gallery/galleries compare equal. */
 function stem(word: string): string {
   let w = word;
-  for (const suffix of ['ers', 'er', 'ing', 'ed', 'es', 's']) {
-    if (w.endsWith(suffix) && w.length - suffix.length >= 3) { w = w.slice(0, -suffix.length); break; }
+  if (w.length > 4 && w.endsWith('ies')) w = `${w.slice(0, -3)}y`;
+  else {
+    for (const suffix of ['ers', 'er', 'ing', 'ed', 'es', 's']) {
+      if (suffix === 'ed' && w.length - 2 < 4) continue; // keep speed, need, feed
+      if (w.endsWith(suffix) && w.length - suffix.length >= 3 && !(suffix === 's' && w.endsWith('ss'))) { w = w.slice(0, -suffix.length); break; }
+    }
   }
-  return w.length > 4 && w.endsWith('e') ? w.slice(0, -1) : w;
+  // Drop a final "e" on both singular and plural forms: size/sizes, file/files, resize/resizer.
+  return w.length > 3 && w.endsWith('e') ? w.slice(0, -1) : w;
 }
+
 function termPairs(query: string): { stem: string; word: string }[] {
   const seen = new Map<string, string>();
   for (const word of normalizeText(query).split(' ')) {
@@ -96,8 +110,9 @@ function containsAll(text: string | null, terms: string[]): boolean {
 }
 
 /** Does the page's own text use the words people searched for? */
-export function alignQuery(query: string, facts: PageTextFacts): QueryAlignment {
+export function alignQuery(query: string, facts: PageTextFacts): QueryAlignment | undefined {
   const pairs = termPairs(query);
+  if (!pairs.length) return undefined; // only filler words: nothing meaningful to check
   const terms = pairs.map((t) => t.stem);
   const titleWords = new Set(normalizeText(facts.title ?? '').split(' ').map(stem));
   return {
@@ -119,6 +134,9 @@ export function attachAlignment(clusters: PageCluster[], factsByPage: Map<string
   for (const cluster of clusters) {
     const facts = factsByPage.get(cluster.page);
     if (!facts) continue;
-    for (const q of cluster.queries.slice(0, perCluster)) q.alignment = alignQuery(q.query, facts);
+    for (const q of cluster.queries.slice(0, perCluster)) {
+      const a = alignQuery(q.query, facts);
+      if (a) q.alignment = a;
+    }
   }
 }

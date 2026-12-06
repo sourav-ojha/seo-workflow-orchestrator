@@ -435,14 +435,18 @@ export async function runAuditWorkflow(
         steps.push({ name: 'search', status: 'complete', itemCount: opportunities.length });
 
         // Query clusters per page, with a check of whether each page's own text uses the searched words.
-        clusters = buildClusters(searchSnapshot, { brandTerms: site.search?.brandTerms ?? [], ctrCurve: site.search?.ctrCurve });
+        // Isolated so a clustering problem can never discard the search results above.
         try {
-          const facts = await fetchPageTextFacts(clusters.slice(0, 10).map((c) => c.page));
-          attachAlignment(clusters, facts);
-        } catch {
-          // alignment is optional context
+          clusters = buildClusters(searchSnapshot, { brandTerms: site.search?.brandTerms ?? [], ctrCurve: site.search?.ctrCurve });
+          try {
+            attachAlignment(clusters, await fetchPageTextFacts(clusters.slice(0, 10).map((c) => c.page)));
+          } catch {
+            // alignment is optional context
+          }
+          await store.writeArtifact(run, 'clusters.json', { schemaVersion: 1, clusters });
+        } catch (err) {
+          reporter?.onProgress?.('search', `⚠ Query clusters skipped: ${redactTokens(err instanceof Error ? err.message : String(err))}`);
         }
-        await store.writeArtifact(run, 'clusters.json', { schemaVersion: 1, clusters });
 
         // Per-URL indexing status. Non-fatal: a failure here must not hide the search results.
         if (site.integrations.searchConsole.inspection?.enabled !== false) {

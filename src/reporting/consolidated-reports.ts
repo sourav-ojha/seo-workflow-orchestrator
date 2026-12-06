@@ -38,11 +38,13 @@ function alignmentNote(a: PageCluster['queries'][number]['alignment']): string {
 }
 
 /** Non-brand queries grouped under the page that earns their impressions. */
+const cell = (text: string): string => text.replace(/\|/g, '\\|').replace(/</g, '&lt;');
+
 export function renderClustersMarkdown(clusters: PageCluster[], limit = 8): string[] {
   const lines: string[] = ['### Page query clusters (non-brand)', '| Page | Impr. | Best pos. | Est. gain | Leading queries (title check) |', '|---|---|---|---|---|'];
   for (const c of clusters.slice(0, limit)) {
-    const qs = c.queries.slice(0, 4).map((q) => `${q.query} (${q.impressions}${q.alignment ? `; ${alignmentNote(q.alignment)}` : ''})`).join('<br>');
-    lines.push(`| ${c.page} | ${c.impressions} | ${c.bestPosition} | +${c.estimatedClickGain} | ${qs} |`);
+    const qs = c.queries.slice(0, 4).map((q) => `${cell(q.query)} (${q.impressions}${q.alignment ? `; ${alignmentNote(q.alignment)}` : ''})`).join('<br>');
+    lines.push(`| ${cell(c.page)} | ${c.impressions} | ${c.bestPosition} | +${c.estimatedClickGain} | ${qs} |`);
   }
   lines.push('');
   return lines;

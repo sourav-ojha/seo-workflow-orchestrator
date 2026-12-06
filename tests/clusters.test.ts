@@ -41,11 +41,32 @@ describe('query to page alignment', () => {
   it('flags the words missing from the title', () => {
     const facts = { title: 'YouTube Thumbnail Maker', h1: 'Thumbnail tool', description: null };
     const a = alignQuery('youtube thumbnail converter', facts);
-    expect(a.inTitle).toBe(false);
-    expect(a.missingInTitle).toEqual(['converter']);
-    expect(a.inH1).toBe(false);
-    expect(alignQuery('youtube thumbnail', facts).inTitle).toBe(true);
-    expect(alignQuery('thumbnail', { title: 't', h1: null, description: null }).inH1).toBeNull();
+    expect(a?.inTitle).toBe(false);
+    expect(a?.missingInTitle).toEqual(['converter']);
+    expect(a?.inH1).toBe(false);
+    expect(alignQuery('youtube thumbnail', facts)?.inTitle).toBe(true);
+    expect(alignQuery('thumbnail', { title: 't', h1: null, description: null })?.inH1).toBeNull();
+  });
+  it('matches common inflections without false gaps', () => {
+    const pairs: [string, string][] = [
+      ['youtube thumbnail size', 'YouTube Thumbnail Sizes'], ['image file', 'Image Files'], ['thumbnail maker', 'Make Thumbnails'],
+      ['page speed', 'Page Speeds'], ['ip address', 'IP Addresses'], ['compress image', 'Compressing Images'], ['photo gallery', 'Photo Galleries'],
+      ['cafe menu', 'Café Menu'],
+    ];
+    for (const [query, title] of pairs) {
+      const a = alignQuery(query, { title, h1: null, description: null });
+      expect(a?.missingInTitle, `${query} vs ${title}`).toEqual([]);
+    }
+  });
+  it('does not claim a gap for queries with no meaningful terms or in other scripts', () => {
+    expect(alignQuery('how to', { title: 'x', h1: null, description: null })).toBeUndefined();
+    expect(alignQuery('изменить размер', { title: 'Изменить размер фото', h1: null, description: null })?.inTitle).toBe(true);
+  });
+  it('skips zero-position rows and gives deep queries no estimated gain', () => {
+    const c = buildClusters(snap([row('zero', 'https://x.test/z/', 10, 0), row('deep', 'https://x.test/d/', 50, 80), row('near', 'https://x.test/n/', 10, 12)]));
+    expect(c.map((x) => x.page)).toEqual(['https://x.test/n/', 'https://x.test/d/']);
+    expect(c.find((x) => x.page.endsWith('/d/'))!.estimatedClickGain).toBe(0);
+    expect(c.find((x) => x.page.endsWith('/n/'))!.queries[0]!.position).toBe(12);
   });
   it('attaches alignment only to pages whose text was fetched', () => {
     const clusters = buildClusters(snap([row('a b', 'https://x.test/1/', 10, 20), row('c d', 'https://x.test/2/', 9, 20)]));
