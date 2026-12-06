@@ -5,6 +5,7 @@ import {
 } from '../technical/structured-data-validator.js';
 import type { TechnicalFinding } from '../technical/siteone-normalizer.js';
 import {
+  aggregateSlashlessRedirects,
   evaluateOnPageRules,
   evaluateSitemapRules,
   extractPageFacts,
@@ -180,7 +181,7 @@ export async function inspectPagesArchitectureAndSchemas(
   return {
     linkGraph,
     schemas: allSchemas,
-    findings: allFindings,
+    findings: aggregateSlashlessRedirects(allFindings, options.siteId, options.origin),
     pages,
     unreachable,
   };

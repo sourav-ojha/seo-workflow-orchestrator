@@ -131,6 +131,50 @@ export function evaluateOnPageRules(
   return out;
 }
 
+function isSlashlessRedirect(finding: TechnicalFinding): boolean {
+  const hops = (finding.evidence.hops ?? []) as RedirectHop[];
+  if (finding.ruleId !== 'http.temporary_redirect' || hops.length !== 1 || !finding.url) return false;
+  try {
+    const from = new URL(hops[0]!.url);
+    const to = new URL(hops[0]!.location);
+    return from.origin === to.origin && from.search === to.search && to.pathname === `${from.pathname}/`;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Per-URL temporary-redirect findings for "/path" -> "/path/" share one root cause (the host's
+ * trailing-slash rule), so they collapse into a single site-level finding. Needs at least `minGroup`
+ * URLs; other temporary redirects stay individual. The target is stable, so the finding id does not
+ * change as the affected count changes between runs.
+ */
+export function aggregateSlashlessRedirects(findings: TechnicalFinding[], siteId: string, origin: string, minGroup = 2): TechnicalFinding[] {
+  const grouped = new Map<number, TechnicalFinding[]>();
+  for (const f of findings) {
+    if (!isSlashlessRedirect(f)) continue;
+    const status = (f.evidence.hops as RedirectHop[])[0]!.status;
+    grouped.set(status, [...(grouped.get(status) ?? []), f]);
+  }
+  const drop = new Set<TechnicalFinding>();
+  const aggregates: TechnicalFinding[] = [];
+  for (const [status, group] of grouped) {
+    if (group.length < minGroup) continue;
+    group.forEach((f) => drop.add(f));
+    const urls = group.map((f) => f.url!).sort();
+    aggregates.push(makeFinding(
+      siteId,
+      'http.temporary_redirect',
+      `Slashless URLs redirect with a temporary ${status} instead of a permanent 301 (${urls.length} URLs)`,
+      'warning',
+      undefined,
+      { rootCause: 'trailing-slash redirect', status, count: urls.length, examples: urls.slice(0, 5), urls },
+      `${origin}#slashless-redirect-${status}`,
+    ));
+  }
+  return [...findings.filter((f) => !drop.has(f)), ...aggregates];
+}
+
 export interface SitemapStats { entries: number; withoutLastmod: number }
 
 /** Parses <url> blocks of a urlset document and counts entries lacking <lastmod>. */

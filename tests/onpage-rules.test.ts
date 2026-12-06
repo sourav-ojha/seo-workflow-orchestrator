@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { evaluateOnPageRules, evaluateSitemapRules, extractPageFacts, sitemapStats, type PageFacts } from '../src/technical/onpage-rules.js';
+import { aggregateSlashlessRedirects, evaluateOnPageRules, evaluateSitemapRules, extractPageFacts, sitemapStats, type PageFacts } from '../src/technical/onpage-rules.js';
 import { inspectPagesArchitectureAndSchemas } from '../src/architecture/page-inspector.js';
 
 const base: PageFacts = {
@@ -92,5 +92,30 @@ describe('inspector integration', () => {
     const redirect = result.findings.find((f) => f.ruleId === 'http.temporary_redirect');
     expect(redirect?.url).toBe('https://s.test/a');
     expect(redirect?.evidence).toMatchObject({ hops: [{ status: 307, location: 'https://s.test/a/' }] });
+  });
+});
+
+describe('slashless redirect aggregation', () => {
+  const hopPage = (path: string, status = 307, location = `https://x.test${path}/`): PageFacts => ({
+    url: `https://x.test${path}`, finalUrl: location, redirects: [{ url: `https://x.test${path}`, status, location }],
+    headers: {}, title: null, description: null, canonical: null, wordCount: 1000,
+  });
+  const run = (pages: PageFacts[]) => aggregateSlashlessRedirects(pages.flatMap((p) => evaluateOnPageRules(p, 'x')), 'x', 'https://x.test');
+
+  it('collapses many slashless temporary redirects into one site-level finding with a stable id', () => {
+    const a = run(['/a', '/b', '/c'].map((p) => hopPage(p)));
+    const b = run(['/a', '/b', '/c', '/d'].map((p) => hopPage(p)));
+    expect(a).toHaveLength(1);
+    expect(a[0]?.evidence.count).toBe(3);
+    expect(a[0]?.evidence.urls).toEqual(['https://x.test/a', 'https://x.test/b', 'https://x.test/c']);
+    expect(a[0]?.url).toBeUndefined();
+    expect(b[0]?.id).toBe(a[0]?.id);
+    expect(b[0]?.evidence.count).toBe(4);
+  });
+
+  it('leaves unrelated and lone temporary redirects as individual findings', () => {
+    const out = run([hopPage('/a'), hopPage('/old', 302, 'https://x.test/new/')]);
+    expect(out).toHaveLength(2);
+    expect(out.every((f) => f.url)).toBe(true);
   });
 });
