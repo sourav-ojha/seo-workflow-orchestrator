@@ -66,6 +66,17 @@ export const DEFAULT_OPPORTUNITY_CONFIG: OpportunityRuleConfig = {
   },
 };
 
+export type OpportunityConfigOverrides = { [K in keyof OpportunityRuleConfig]?: Partial<OpportunityRuleConfig[K]> };
+
+export interface OpportunityOptions {
+  /** Queries containing any of these terms are branded: excluded from cannibalization, tagged elsewhere. */
+  brandTerms?: string[];
+}
+
+function normalizeQuery(q: string): string {
+  return q.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
 function generateId(ruleId: string, key: string): string {
   const hash = createHash('sha256').update(`${ruleId}:${key}`).digest('hex').slice(0, 10);
   return `opp_${ruleId}_${hash}`;
@@ -74,8 +85,16 @@ function generateId(ruleId: string, key: string): string {
 export function detectOpportunities(
   current: SearchMetricsSnapshot,
   prior?: SearchMetricsSnapshot,
-  configOverrides?: Partial<OpportunityRuleConfig>
+  configOverrides?: OpportunityConfigOverrides,
+  options: OpportunityOptions = {}
 ): Opportunity[] {
+  const brandTerms = (options.brandTerms ?? []).map(normalizeQuery).filter(Boolean);
+  const isBrandQuery = (q: string | null | undefined): boolean => {
+    if (!q) return false;
+    const n = normalizeQuery(q);
+    return brandTerms.some((t) => n.includes(t));
+  };
+  const D = DEFAULT_OPPORTUNITY_CONFIG;
   const config: OpportunityRuleConfig = {
     highImpressionsLowCtr: { ...DEFAULT_OPPORTUNITY_CONFIG.highImpressionsLowCtr, ...configOverrides?.highImpressionsLowCtr },
     strikingDistance: { ...DEFAULT_OPPORTUNITY_CONFIG.strikingDistance, ...configOverrides?.strikingDistance },
@@ -92,7 +111,11 @@ export function detectOpportunities(
     if (!item.measured || item.impressions === null || item.clicks === null || item.ctr === null || item.position === null) continue;
     const { minImpressions, maxCtr, maxPosition } = config.highImpressionsLowCtr;
     if (item.impressions >= minImpressions && item.ctr < maxCtr && item.position <= maxPosition) {
-      const confidence = item.impressions >= minImpressions * 5 ? 'high' : 'medium';
+      const meetsDefault =
+        item.impressions >= D.highImpressionsLowCtr.minImpressions &&
+        item.ctr < D.highImpressionsLowCtr.maxCtr &&
+        item.position <= D.highImpressionsLowCtr.maxPosition;
+      const confidence = !meetsDefault ? 'low' : item.impressions >= minImpressions * 5 ? 'high' : 'medium';
       opportunities.push({
         id: generateId('high-impressions-low-ctr', item.query ?? ''),
         ruleId: 'high-impressions-low-ctr',
@@ -108,6 +131,7 @@ export function detectOpportunities(
         thresholds: { minImpressions, maxCtr, maxPosition },
         confidence,
         isCandidate: false,
+        ...(isBrandQuery(item.query) ? { isBrand: true } : {}),
         explanation: `Query '${item.query}' generated ${item.impressions} impressions with ${(item.ctr * 100).toFixed(2)}% CTR (below ${(maxCtr * 100).toFixed(1)}% threshold) at average position ${item.position.toFixed(1)}. Improving title tags and meta descriptions could yield additional clicks.`,
         suggestedAction: 'Review and optimize title and meta description to improve organic click-through rate.',
       });
@@ -119,7 +143,11 @@ export function detectOpportunities(
     if (!item.measured || item.impressions === null || item.clicks === null || item.position === null) continue;
     const { minPosition, maxPosition, minImpressions } = config.strikingDistance;
     if (item.position >= minPosition && item.position <= maxPosition && item.impressions >= minImpressions) {
-      const confidence = item.position <= 10.0 && item.impressions >= minImpressions * 2 ? 'high' : 'medium';
+      const meetsDefault =
+        item.position >= D.strikingDistance.minPosition &&
+        item.position <= D.strikingDistance.maxPosition &&
+        item.impressions >= D.strikingDistance.minImpressions;
+      const confidence = !meetsDefault ? 'low' : item.position <= 10.0 && item.impressions >= minImpressions * 2 ? 'high' : 'medium';
       opportunities.push({
         id: generateId('striking-distance', item.query ?? ''),
         ruleId: 'striking-distance',
@@ -135,6 +163,7 @@ export function detectOpportunities(
         thresholds: { minPosition, maxPosition, minImpressions },
         confidence,
         isCandidate: false,
+        ...(isBrandQuery(item.query) ? { isBrand: true } : {}),
         explanation: `Query '${item.query}' ranks at average position ${item.position.toFixed(1)} with ${item.impressions} impressions. Targeted on-page optimization, content depth, and internal linking could elevate it into top organic positions.`,
         suggestedAction: 'Enhance target page content depth, ensure primary keyword alignment in headings, and add relevant internal links.',
       });
@@ -269,6 +298,7 @@ export function detectOpportunities(
   }
 
   for (const [query, pageMap] of queryGroupMap.entries()) {
+    if (isBrandQuery(query)) continue; // brand queries legitimately return home + sitelinks
     if (pageMap.size < config.cannibalizationCandidate.minPages) continue;
     const pageEntries = [...pageMap.entries()].map(([page, stats]) => ({ page, ...stats }));
     const totalQueryImpressions = pageEntries.reduce((sum, p) => sum + p.impressions, 0);

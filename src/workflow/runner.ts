@@ -294,9 +294,13 @@ export async function runAuditWorkflow(
   }
 
   // Step 3b: Google CrUX (Field Data)
-  if (site.integrations?.crux?.enabled) {
+  const cruxApiKey = site.integrations?.crux?.apiKey || process.env.GOOGLE_CRUX_API_KEY || process.env.CRUX_API_KEY;
+  if (site.integrations?.crux?.enabled && !cruxApiKey) {
+    // The CrUX API rejects unauthenticated calls; a missing key is configuration, not a failed audit.
+    steps.push({ name: 'crux', status: 'skipped' });
+    reporter?.onProgress?.('performance', '⚠ CrUX enabled but no GOOGLE_CRUX_API_KEY set; skipping field data');
+  } else if (site.integrations?.crux?.enabled) {
     try {
-      const cruxApiKey = site.integrations.crux.apiKey || process.env.GOOGLE_CRUX_API_KEY || process.env.CRUX_API_KEY;
       const cruxAdapter = new CruxAdapter();
       cruxResult = await cruxAdapter.query({
         url: site.site.domain,
@@ -337,11 +341,14 @@ export async function runAuditWorkflow(
         const accessToken = await tokenManager.getValidAccessToken(site.site.id);
         const property = site.integrations.searchConsole.property ?? `sc-domain:${new URL(site.site.domain).hostname}`;
 
-        const now = new Date();
-        const endDate = formatDate(new Date(now.getTime() - 2 * 24 * 3600 * 1000)); // 2 days ago for final GSC data
-        const startDate = formatDate(new Date(now.getTime() - 30 * 24 * 3600 * 1000));
-        const priorEndDate = formatDate(new Date(now.getTime() - 31 * 24 * 3600 * 1000));
-        const priorStartDate = formatDate(new Date(now.getTime() - 59 * 24 * 3600 * 1000));
+        const windowDays = site.search?.windowDays ?? 28;
+        const day = 24 * 3600 * 1000;
+        const end = new Date(Date.now() - 2 * day); // 2 days ago for final GSC data
+        const endDate = formatDate(end);
+        const startDate = formatDate(new Date(end.getTime() - (windowDays - 1) * day));
+        const priorEnd = new Date(end.getTime() - windowDays * day);
+        const priorEndDate = formatDate(priorEnd);
+        const priorStartDate = formatDate(new Date(priorEnd.getTime() - (windowDays - 1) * day));
 
         const adapter = new SearchConsoleAdapter();
         const currentQueryRes = await adapter.query({
@@ -400,7 +407,9 @@ export async function runAuditWorkflow(
           rawByPage: priorPageRes.rows,
         });
 
-        opportunities = detectOpportunities(searchSnapshot, priorSnapshot);
+        opportunities = detectOpportunities(searchSnapshot, priorSnapshot, site.search?.opportunities, {
+          brandTerms: site.search?.brandTerms ?? [],
+        });
         steps.push({ name: 'search', status: 'complete', itemCount: opportunities.length });
       }
 

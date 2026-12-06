@@ -84,6 +84,18 @@ Evaluates 5 deterministic rules:
 4. **High impressions, low clicks pages** (`high-impressions-low-clicks`): Pages generating >= 500 impressions but <= 5 clicks.
 5. **Query cannibalization candidates** (`cannibalization-candidate`): Queries where multiple URLs receive significant impression share (>= 15%), labeled strictly as candidate signals requiring SERP verification.
 
+## Search tuning (`search:` in the site YAML)
+
+```yaml
+search:
+  brandTerms: [sizetune]      # excluded from cannibalization; tagged isBrand elsewhere
+  windowDays: 90              # GSC window (7-180, default 28); the prior window is the same length
+  opportunities:              # per-site overrides of the default opportunity thresholds
+    strikingDistance: { minImpressions: 10 }
+```
+
+Matches below the built-in defaults are reported with `confidence: low`. CrUX needs `GOOGLE_CRUX_API_KEY`; without it the step is `skipped`, and `insufficient_data` is a normal result for low-traffic origins.
+
 ## Development
 
 ```sh

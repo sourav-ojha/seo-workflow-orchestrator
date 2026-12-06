@@ -84,6 +84,7 @@ jobs:
         env:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_CRUX_API_KEY: ${{ secrets.GOOGLE_CRUX_API_KEY }}
         run: |
           SITE_ID="${{ github.event.inputs.site || 'sizetune' }}"
           echo "Starting audit workflow for site: ${SITE_ID}"

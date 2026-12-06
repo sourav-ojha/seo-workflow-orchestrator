@@ -241,3 +241,44 @@ describe('Deterministic Opportunity Rules', () => {
     });
   });
 });
+
+describe('Phase 2: brand terms and per-site thresholds', () => {
+  const row = (query: string, page: string, impressions: number, clicks = 1) => ({
+    query, page, clicks, impressions, ctr: clicks / impressions, position: 3, dataKind: 'search' as const, dataState: 'final' as const, measured: true,
+  });
+
+  it('excludes brand queries from cannibalization but keeps non-brand ones', () => {
+    const snap = createMockSnapshot({
+      byQueryAndPage: [
+        row('SizeTune', 'https://sizetune.com/', 150),
+        row('SizeTune', 'https://sizetune.com/about/', 120),
+        row('resize photo', 'https://sizetune.com/a/', 150),
+        row('resize photo', 'https://sizetune.com/b/', 120),
+      ],
+    });
+    const cannibal = detectOpportunities(snap, undefined, undefined, { brandTerms: ['sizetune'] }).filter((o) => o.ruleId === 'cannibalization-candidate');
+    expect(cannibal.map((o) => o.target.query)).toEqual(['resize photo']);
+    const without = detectOpportunities(snap).filter((o) => o.ruleId === 'cannibalization-candidate');
+    expect(without).toHaveLength(2);
+  });
+
+  it('keeps brand queries in low-CTR but tags them isBrand', () => {
+    const snap = createMockSnapshot({
+      byQuery: [{ query: 'sizetune app', clicks: 2, impressions: 275, ctr: 0.0073, position: 1.2, dataKind: 'search', dataState: 'final', measured: true }],
+    });
+    const opps = detectOpportunities(snap, undefined, undefined, { brandTerms: ['SizeTune'] }).filter((o) => o.ruleId === 'high-impressions-low-ctr');
+    expect(opps).toHaveLength(1);
+    expect(opps[0]?.isBrand).toBe(true);
+  });
+
+  it('lets per-site overrides lower thresholds and marks sub-default matches low confidence', () => {
+    const snap = createMockSnapshot({
+      byQuery: [{ query: 'small q', clicks: 0, impressions: 40, ctr: 0, position: 8, dataKind: 'search', dataState: 'final', measured: true }],
+    });
+    expect(detectOpportunities(snap).filter((o) => o.ruleId === 'high-impressions-low-ctr')).toHaveLength(0);
+    const opps = detectOpportunities(snap, undefined, { highImpressionsLowCtr: { minImpressions: 30 } }).filter((o) => o.ruleId === 'high-impressions-low-ctr');
+    expect(opps).toHaveLength(1);
+    expect(opps[0]?.confidence).toBe('low');
+    expect(opps[0]?.isBrand).toBeUndefined();
+  });
+});

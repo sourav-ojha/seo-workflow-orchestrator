@@ -371,4 +371,20 @@ describe('Audit Workflow Orchestration', () => {
     expect(events.some((e) => e.includes('⚠ Unlighthouse audit completed with partial results'))).toBe(true);
     expect(events.some((e) => e.includes('⚠ Search opportunities evaluated with partial results'))).toBe(true);
   });
+
+  it('skips CrUX without failing the run when no API key is configured', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'seo-workflow-'));
+    tempDirs.push(root);
+    vi.stubEnv('GOOGLE_CRUX_API_KEY', '');
+    vi.stubEnv('CRUX_API_KEY', '');
+    const site = createMockSite(root, {
+      integrations: { crux: { enabled: true, formFactor: 'ALL_FORM_FACTORS' } },
+      audits: { technical: false, performance: false, searchPerformance: false },
+    });
+    const result = await runAuditWorkflow(site, { discoveryFn: vi.fn().mockResolvedValue(['https://sizetune.com/']) });
+    vi.unstubAllEnvs();
+    expect(result.status).toBe('complete');
+    const manifest = JSON.parse(await readFile(join(root, 'sizetune', 'runs', result.runId, 'manifest.json'), 'utf8'));
+    expect(manifest.steps.find((st: { name: string }) => st.name === 'crux')?.status).toBe('skipped');
+  });
 });

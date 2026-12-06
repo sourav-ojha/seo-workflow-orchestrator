@@ -22,6 +22,8 @@ export interface Opportunity {
   comparisonPeriod?: OpportunityComparisonPeriod;
   confidence: OpportunityConfidence;
   isCandidate: boolean;
+  /** True when the query contains a configured brand term. */
+  isBrand?: boolean;
   explanation: string;
   suggestedAction: string;
 }
