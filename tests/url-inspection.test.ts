@@ -38,3 +38,30 @@ describe('URL inspection', () => {
     expect(f[1]?.title).toContain('Discovered - currently not indexed');
   });
 });
+
+describe('URL inspection hardening', () => {
+  it('treats an empty result as a failed lookup, not as not-indexed', async () => {
+    const fetchFn = (async () => new Response('{}', { status: 200 })) as unknown as typeof fetch;
+    const res = await inspectUrls({ accessToken: 't', property: 'p', urls: ['https://x.test/a'], maxUrls: 5, fetchFn });
+    expect(res.statuses[0]).toMatchObject({ verdict: 'ERROR' });
+    expect(indexingFindings(res.statuses, 'x')[0]?.ruleId).toBe('index.inspection_failed');
+  });
+
+  it('ignores intentional exclusions such as alternate pages and noindex', () => {
+    const f = indexingFindings([
+      { url: 'https://x.test/a', verdict: 'NEUTRAL', coverageState: 'Alternate page with proper canonical tag' },
+      { url: 'https://x.test/b', verdict: 'NEUTRAL', coverageState: "Excluded by 'noindex' tag" },
+    ], 'x');
+    expect(f).toHaveLength(0);
+  });
+
+  it('stops after sustained 429s and reports quota exceeded instead of failing every URL', async () => {
+    let calls = 0;
+    const fetchFn = (async () => { calls++; return new Response('{}', { status: 429 }); }) as unknown as typeof fetch;
+    const urls = Array.from({ length: 20 }, (_, i) => `https://x.test/${i}`);
+    const res = await inspectUrls({ accessToken: 't', property: 'p', urls, maxUrls: 20, concurrency: 1, fetchFn });
+    expect(res.quotaExceeded).toBe(true);
+    expect(calls).toBeLessThanOrEqual(3);
+    expect(res.skipped).toBeGreaterThan(15);
+  });
+});

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { SearchMetricsSnapshot } from '../normalizer/types.js';
 import type { Opportunity } from './types.js';
+import { estimateClickGain, expectedCtr, STRIKING_TARGET_POSITION } from './scoring.js';
 
 export interface OpportunityRuleConfig {
   highImpressionsLowCtr: {
@@ -71,6 +72,8 @@ export type OpportunityConfigOverrides = { [K in keyof OpportunityRuleConfig]?: 
 export interface OpportunityOptions {
   /** Queries containing any of these terms are branded: excluded from cannibalization, tagged elsewhere. */
   brandTerms?: string[];
+  /** Expected CTR for positions 1-10, replacing the built-in curve. */
+  ctrCurve?: number[];
 }
 
 function normalizeQuery(q: string): string {
@@ -94,6 +97,7 @@ export function detectOpportunities(
     const n = normalizeQuery(q);
     return brandTerms.some((t) => n.includes(t));
   };
+  const curve = options.ctrCurve && options.ctrCurve.length ? options.ctrCurve : undefined;
   const D = DEFAULT_OPPORTUNITY_CONFIG;
   const config: OpportunityRuleConfig = {
     highImpressionsLowCtr: { ...DEFAULT_OPPORTUNITY_CONFIG.highImpressionsLowCtr, ...configOverrides?.highImpressionsLowCtr },
@@ -131,6 +135,7 @@ export function detectOpportunities(
         thresholds: { minImpressions, maxCtr, maxPosition },
         confidence,
         isCandidate: false,
+        estimatedClickGain: estimateClickGain(item.impressions, item.ctr, expectedCtr(item.position, curve)),
         ...(isBrandQuery(item.query) ? { isBrand: true } : {}),
         explanation: `Query '${item.query}' generated ${item.impressions} impressions with ${(item.ctr * 100).toFixed(2)}% CTR (below ${(maxCtr * 100).toFixed(1)}% threshold) at average position ${item.position.toFixed(1)}. Improving title tags and meta descriptions could yield additional clicks.`,
         suggestedAction: 'Review and optimize title and meta description to improve organic click-through rate.',
@@ -163,6 +168,7 @@ export function detectOpportunities(
         thresholds: { minPosition, maxPosition, minImpressions },
         confidence,
         isCandidate: false,
+        estimatedClickGain: estimateClickGain(item.impressions, item.ctr ?? 0, expectedCtr(Math.max(1, Math.min(STRIKING_TARGET_POSITION, Math.floor(item.position) - 1)), curve)),
         ...(isBrandQuery(item.query) ? { isBrand: true } : {}),
         explanation: `Query '${item.query}' ranks at average position ${item.position.toFixed(1)} with ${item.impressions} impressions. Targeted on-page optimization, content depth, and internal linking could elevate it into top organic positions.`,
         suggestedAction: 'Enhance target page content depth, ensure primary keyword alignment in headings, and add relevant internal links.',

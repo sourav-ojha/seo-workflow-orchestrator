@@ -31,24 +31,28 @@ export interface InspectOptions {
   fetchFn?: typeof fetch;
 }
 
-export interface InspectResult { statuses: IndexStatus[]; skipped: number }
+export interface InspectResult { statuses: IndexStatus[]; skipped: number; quotaExceeded: boolean }
 
 export async function inspectUrls(options: InspectOptions): Promise<InspectResult> {
   const fetchFn = options.fetchFn ?? globalThis.fetch;
   const targets = [...options.urls].sort().slice(0, options.maxUrls);
   const statuses: IndexStatus[] = new Array(targets.length);
   let next = 0;
+  const state = { quotaExceeded: false };
   const worker = async () => {
-    while (next < targets.length) {
+    while (next < targets.length && !state.quotaExceeded) {
       const i = next++;
-      statuses[i] = await inspectOne(fetchFn, options.accessToken, options.property, targets[i]!);
+      statuses[i] = await inspectOne(fetchFn, options.accessToken, options.property, targets[i]!, state);
     }
   };
   await Promise.all(Array.from({ length: Math.min(options.concurrency ?? 3, targets.length) }, worker));
-  return { statuses, skipped: Math.max(0, options.urls.length - targets.length) };
+  // After a sustained 429 the remaining URLs are not attempted: they are reported as skipped, not failed.
+  const done = statuses.filter(Boolean);
+  return { statuses: done, skipped: Math.max(0, options.urls.length - done.length), quotaExceeded: state.quotaExceeded };
 }
 
-async function inspectOne(fetchFn: typeof fetch, accessToken: string, property: string, url: string): Promise<IndexStatus> {
+async function inspectOne(fetchFn: typeof fetch, accessToken: string, property: string, url: string, state: { quotaExceeded: boolean }): Promise<IndexStatus> {
+  let lastStatus = 'no response';
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const res = await fetchFn(ENDPOINT, {
@@ -57,7 +61,9 @@ async function inspectOne(fetchFn: typeof fetch, accessToken: string, property: 
         body: JSON.stringify({ inspectionUrl: url, siteUrl: property }),
       });
       if (res.status === 429 || res.status >= 500) {
-        await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
+        lastStatus = `HTTP ${res.status}`;
+        if (res.status === 429 && attempt === 2) { state.quotaExceeded = true; break; }
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
         continue;
       }
       if (!res.ok) {
@@ -65,7 +71,9 @@ async function inspectOne(fetchFn: typeof fetch, accessToken: string, property: 
         return { url, verdict: 'ERROR', error: `HTTP ${res.status}` };
       }
       const body = (await res.json()) as { inspectionResult?: { indexStatusResult?: Record<string, string> } };
-      const r = body.inspectionResult?.indexStatusResult ?? {};
+      const r = body.inspectionResult?.indexStatusResult;
+      // An empty or unspecified result is a failed lookup, never evidence that the page is unindexed.
+      if (!r || !r.verdict || r.verdict === 'VERDICT_UNSPECIFIED') return { url, verdict: 'ERROR', error: 'empty inspection result' };
       return {
         url,
         verdict: r.verdict ?? 'VERDICT_UNSPECIFIED',
@@ -82,7 +90,7 @@ async function inspectOne(fetchFn: typeof fetch, accessToken: string, property: 
       await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
     }
   }
-  return { url, verdict: 'ERROR', error: 'retries exhausted' };
+  return { url, verdict: 'ERROR', error: `${lastStatus} after retries` };
 }
 
 function sameUrl(a: string, b: string): boolean {
@@ -107,6 +115,8 @@ export function indexingFindings(statuses: IndexStatus[], siteId: string): Techn
       continue;
     }
     if (s.verdict !== 'PASS') {
+      // Intentional exclusions (alternate pages, noindex, redirects) are not defects to chase.
+      if (s.verdict === 'NEUTRAL' && /alternate page|noindex|redirect/i.test(s.coverageState ?? '')) continue;
       out.push(finding(siteId, 'index.not_indexed', `URL is not indexed by Google: ${s.coverageState ?? s.verdict}`, 'warning', s.url, {
         verdict: s.verdict, coverageState: s.coverageState, indexingState: s.indexingState, pageFetchState: s.pageFetchState, robotsTxtState: s.robotsTxtState, lastCrawlTime: s.lastCrawlTime,
       }));

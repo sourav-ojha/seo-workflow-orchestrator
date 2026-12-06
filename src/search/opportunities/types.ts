@@ -24,6 +24,8 @@ export interface Opportunity {
   isCandidate: boolean;
   /** True when the query contains a configured brand term. */
   isBrand?: boolean;
+  /** Estimated extra clicks per reporting window if the issue is fixed (generic CTR curve; an estimate, not a forecast). */
+  estimatedClickGain?: number;
   explanation: string;
   suggestedAction: string;
 }

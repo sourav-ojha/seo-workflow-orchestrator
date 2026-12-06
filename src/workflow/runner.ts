@@ -23,7 +23,7 @@ import { CruxAdapter, type CruxQueryResult } from '../performance/crux-adapter.j
 import { inspectPagesArchitectureAndSchemas } from '../architecture/page-inspector.js';
 import type { LinkGraphReport } from '../architecture/types.js';
 import { ONPAGE_RULE_IDS } from '../technical/onpage-rules.js';
-import { inspectUrls, indexingFindings, isIndexingFinding, type IndexStatus } from '../search/inspection/url-inspection.js';
+import { inspectUrls, indexingFindings, isIndexingFinding } from '../search/inspection/url-inspection.js';
 import type { ParsedSchemaItem } from '../technical/structured-data-types.js';
 import {
   renderConsolidatedMarkdownReport,
@@ -93,7 +93,6 @@ export async function runAuditWorkflow(
   let technicalProduced = false;
   let inspectionFindings: TechnicalFinding[] | undefined;
   let persistedFindings: TechnicalFinding[] = previousFindings;
-  let indexStatuses: IndexStatus[] | undefined;
 
   // Step 1: Discovery
   let urls: string[] = [];
@@ -428,6 +427,7 @@ export async function runAuditWorkflow(
 
         opportunities = detectOpportunities(searchSnapshot, priorSnapshot, site.search?.opportunities, {
           brandTerms: site.search?.brandTerms ?? [],
+          ctrCurve: site.search?.ctrCurve,
         });
         steps.push({ name: 'search', status: 'complete', itemCount: opportunities.length });
 
@@ -437,17 +437,18 @@ export async function runAuditWorkflow(
             const maxUrls = site.integrations.searchConsole.inspection?.maxUrls ?? 200;
             reporter?.onProgress?.('search', `Inspecting indexing status for up to ${Math.min(maxUrls, urls.length)} URLs...`);
             const inspected = await inspectUrls({ accessToken, property, urls, maxUrls });
-            indexStatuses = inspected.statuses;
             const fresh = indexingFindings(inspected.statuses, site.site.id);
             const inspectedUrls = inspected.statuses.filter((st) => st.verdict !== 'ERROR').map((st) => st.url);
             const reconciled = reconcileFindings(previousFindings.filter(isIndexingFinding), fresh, { auditedUrls: inspectedUrls, completeSite: false });
             persistedFindings = [...persistedFindings.filter((f) => !isIndexingFinding(f)), ...reconciled].sort((x, y) => x.id.localeCompare(y.id));
             await store.writeFindings(site.site.id, persistedFindings);
             technicalFindings = [...technicalFindings, ...reconciled];
-            await store.writeArtifact(run, 'indexing.json', { schemaVersion: 1, property, skipped: inspected.skipped, statuses: inspected.statuses });
+            await store.writeArtifact(run, 'indexing.json', { schemaVersion: 1, property, skipped: inspected.skipped, quotaExceeded: inspected.quotaExceeded, statuses: inspected.statuses });
             const failed = inspected.statuses.filter((st) => st.verdict === 'ERROR').length;
-            steps.push({ name: 'indexing', status: failed ? 'partial' : 'complete', itemCount: inspected.statuses.length, ...(failed ? { error: `${failed} URL(s) could not be inspected` } : {}) });
-            if (failed) incompleteDomains.push('indexing');
+            const incomplete = failed > 0 || inspected.quotaExceeded || inspected.skipped > 0;
+            const note = inspected.quotaExceeded ? 'Search Console quota exceeded; remaining URLs were not inspected' : failed ? `${failed} URL(s) could not be inspected` : `${inspected.skipped} URL(s) over the inspection cap were not inspected`;
+            steps.push({ name: 'indexing', status: incomplete ? 'partial' : 'complete', itemCount: inspected.statuses.length, ...(incomplete ? { error: note } : {}) });
+            if (incomplete) incompleteDomains.push('indexing');
             reporter?.onProgress?.('search', `✔ Indexing inspected (${inspected.statuses.length - failed} ok, ${failed} failed, ${inspected.skipped} over cap)`);
           } catch (err) {
             const message = redactTokens(err instanceof Error ? err.message : String(err));

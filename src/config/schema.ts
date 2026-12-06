@@ -57,6 +57,8 @@ export const siteConfigSchema = z.object({
     brandTerms: z.array(z.string().trim().min(1)).default([]),
     windowDays: z.number().int().min(7).max(180).default(28),
     opportunities: opportunityThresholdsSchema.optional(),
+    /** Expected CTR for organic positions 1-10 (fractions), replacing the built-in curve. */
+    ctrCurve: z.array(z.number().min(0).max(1)).length(10).optional(),
   }).optional(),
   storage: z.object({ type: z.literal('local'), path: z.string() }).default({ type: 'local', path: '.seo-data' }),
 });

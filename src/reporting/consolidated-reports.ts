@@ -253,7 +253,8 @@ export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): 
   }
 
   // Add search opportunities (brand queries are informational, never action items)
-  for (const opp of data.opportunities.filter((o) => !o.isBrand)) {
+  const rankedOpps = data.opportunities.filter((o) => !o.isBrand).sort((a, b) => (b.estimatedClickGain ?? -1) - (a.estimatedClickGain ?? -1) || a.id.localeCompare(b.id));
+  for (const opp of rankedOpps) {
     const target = opp.target.query
       ? `Query: '${opp.target.query}'`
       : opp.target.page
@@ -264,7 +265,7 @@ export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): 
     actionItems.push({
       priority: opp.confidence === 'high' ? 'high' : opp.confidence === 'medium' ? 'medium' : 'low',
       category: 'Search',
-      item: opp.title,
+      item: opp.estimatedClickGain !== undefined ? `${opp.title} (est. +${opp.estimatedClickGain} clicks/window)` : opp.title,
       impact: opp.confidence === 'high' ? 'High' : opp.confidence === 'medium' ? 'Medium' : 'Low',
       effort: 'Medium',
       target,
