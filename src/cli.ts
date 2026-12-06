@@ -15,6 +15,7 @@ import { LocalRunStore } from './storage/local-run-store.js';
 import { applyUrlFilters } from './discovery/filters.js';
 import { inspectTools } from './tools/check.js';
 import { loadSiteConfig, sitesDirectory } from './config/sites.js';
+import { loadHandoffInput, renderHandoff } from './reporting/handoff.js';
 import { readFindings } from './technical/audit.js';
 import { renderCsvReport, renderJsonReport, renderMarkdownReport } from './technical/reports.js';
 import { compareLatestPerformance, runPerformanceAuditForSite } from './technical/performance-audit.js';
@@ -412,6 +413,17 @@ cli.command('report <siteId>').description('Render the latest technical findings
       else if (format === 'markdown' || format === 'md') console.log(renderMarkdownReport(findings));
       else if (format === 'csv') process.stdout.write(renderCsvReport(findings));
       else { console.error(`Unsupported report format: ${options.format}`); process.exitCode = 2; }
+    } catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }
+  });
+cli.command('handoff <siteId>').description('Write a developer handoff (markdown work list) from the latest audit artifacts')
+  .option('--out <path>', 'write to a file instead of stdout')
+  .action(async (siteId: string, options: { out?: string }) => {
+    try {
+      const site = await loadSiteConfig(siteId);
+      const input = await loadHandoffInput(site, await readFindings(site));
+      const markdown = renderHandoff(input);
+      if (options.out) { await writeFile(resolve(options.out), markdown); console.log(`Handoff written to ${resolve(options.out)}`); }
+      else process.stdout.write(markdown);
     } catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }
   });
 cli.command('prune <site>')
