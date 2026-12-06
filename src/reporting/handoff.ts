@@ -6,6 +6,7 @@ import type { Opportunity } from '../search/opportunities/types.js';
 import type { PageCluster } from '../search/clusters.js';
 import type { IndexStatus } from '../search/inspection/url-inspection.js';
 import type { TechnicalFinding } from '../technical/siteone-normalizer.js';
+import type { LinkGraphReport } from '../architecture/types.js';
 import { renderClustersMarkdown, technicalAction } from './consolidated-reports.js';
 
 export interface HandoffInput {
@@ -18,6 +19,7 @@ export interface HandoffInput {
   findings: TechnicalFinding[];
   cruxStatus?: string;
   brandTerms?: string[];
+  linkGraph?: LinkGraphReport;
 }
 
 /** Wraps bare <tags> in code spans so they survive markdown rendering. */
@@ -29,6 +31,19 @@ function groupFindings(findings: TechnicalFinding[]): [string, TechnicalFinding[
   const groups = new Map<string, TechnicalFinding[]>();
   for (const f of findings) groups.set(f.ruleId, [...(groups.get(f.ruleId) ?? []), f]);
   return [...groups].sort((a, b) => (SEVERITY_ORDER[a[1][0]!.severity] ?? 9) - (SEVERITY_ORDER[b[1][0]!.severity] ?? 9) || b[1].length - a[1].length);
+}
+
+/** Internal-link facts for one unindexed page, and indexed pages that could link to it. */
+export function linkAdvice(url: string, graph: LinkGraphReport, indexed: Set<string>, impressionsByPage: Map<string, number>): { total: number; fromIndexed: number; fromHome: boolean; suggest: string[] } {
+  const node = graph.nodes[url];
+  const inlinks = (node?.inlinks ?? []).filter((u) => u !== url);
+  const home = Object.keys(graph.nodes).find((u) => new URL(u).pathname === '/');
+  const linked = new Set(inlinks);
+  const suggest = [...indexed]
+    .filter((u) => u !== url && !linked.has(u) && graph.nodes[u])
+    .sort((a, b) => (impressionsByPage.get(b) ?? 0) - (impressionsByPage.get(a) ?? 0) || a.localeCompare(b))
+    .slice(0, 3);
+  return { total: inlinks.length, fromIndexed: inlinks.filter((u) => indexed.has(u)).length, fromHome: !!home && linked.has(home), suggest };
 }
 
 function windowDays(s: SearchMetricsSnapshot): number {
@@ -93,6 +108,18 @@ export function renderHandoff(input: HandoffInput): string {
     for (const [reason, list] of [...byReason].sort((a, b) => b[1].length - a[1].length)) {
       const label = (f: TechnicalFinding) => `\`${(f.url ?? '').replace(input.site.domain.replace(/\/$/, ''), '') || '/'}\`${f.evidence.lastCrawlTime ? ` (last crawled ${String(f.evidence.lastCrawlTime).slice(0, 10)})` : ''}`;
       body.push(`- **${reason}** (${list.length}): ${list.sort((a, b) => (a.url ?? '').localeCompare(b.url ?? '')).map(label).join(', ')}`);
+    }
+    if (input.linkGraph) {
+      const home = input.site.domain.replace(/\/$/, '');
+      const short = (u: string) => `\`${u.replace(home, '') || '/'}\``;
+      const indexed = new Set(statuses.filter((x) => x.verdict === 'PASS').map((x) => x.url));
+      const impressions = new Map((input.search?.snapshot.byPage ?? []).filter((p) => p.page).map((p) => [p.page!, p.impressions ?? 0]));
+      body.push('', 'Internal links to each unindexed page (from the last crawl). Few links, or links only from other unindexed pages, make a page hard for Google to value:', '', '| Page | Links in | From indexed pages | Linked from home | Add a link from (indexed, highest traffic, not linking yet) |', '|---|---|---|---|---|');
+      for (const f of [...notIndexed].sort((a, b) => (a.url ?? '').localeCompare(b.url ?? ''))) {
+        const a = linkAdvice(f.url ?? '', input.linkGraph, indexed, impressions);
+        body.push(`| ${short(f.url ?? '')} | ${a.total} | ${a.fromIndexed} | ${a.fromHome ? 'yes' : 'no'} | ${a.suggest.map(short).join(', ') || '-'} |`);
+      }
+      body.push('', 'Suggested source pages are chosen by traffic only, not topic. Pick the ones where a link makes sense for a reader.');
     }
     body.push('', `Action: ${md(technicalAction('index.not_indexed', ''))}`, 'On a new, low-authority site, "discovered, not indexed" is common and can take weeks to clear; the levers are internal links from already-indexed pages and clearly useful content. For "unknown to Google" pages, confirm they appear in the sitemap you submitted in Search Console. "Request indexing" in Search Console has a small daily quota, so use it for the pages you care about most.');
     work('Get unindexed pages indexed', body);
@@ -160,6 +187,7 @@ export async function loadHandoffInput(site: SiteConfig, findings: TechnicalFind
   const opps = await latestArtifact<Opportunity[]>(runsDir, runNames, 'opportunities.json');
   const clusters = await latestArtifact<{ clusters: PageCluster[] }>(runsDir, runNames, 'clusters.json');
   const indexing = await latestArtifact<{ statuses: IndexStatus[]; skipped?: number; quotaExceeded?: boolean }>(runsDir, runNames, 'indexing.json');
+  const links = await latestArtifact<LinkGraphReport>(runsDir, runNames, 'links.json');
   const crux = await latestArtifact<{ status?: string }>(runsDir, runNames, 'crux.json');
   return {
     site: { id: site.site.id, name: site.site.name, domain: site.site.domain },
@@ -169,6 +197,7 @@ export async function loadHandoffInput(site: SiteConfig, findings: TechnicalFind
     clusters: clusters?.value.clusters ?? [],
     indexing: indexing ? { statuses: indexing.value.statuses, runId: indexing.runId, skipped: indexing.value.skipped, quotaExceeded: indexing.value.quotaExceeded } : undefined,
     brandTerms: site.search?.brandTerms ?? [],
+    linkGraph: links?.value,
     findings,
     cruxStatus: crux?.value.status,
   };

@@ -40,3 +40,20 @@ describe('handoff', () => {
     expect(md).toContain('Leave alone');
   });
 });
+
+describe('internal link advice for unindexed pages', () => {
+  it('counts inlinks and suggests indexed, high-traffic pages that do not link yet', async () => {
+    const { linkAdvice } = await import('../src/reporting/handoff.js');
+    const node = (url: string, inlinks: string[]) => ({ url, inlinks, outlinks: [], inlinkCount: inlinks.length, outlinkCount: 0, clickDepth: 1, isOrphan: false });
+    const graph = { totalPages: 4, orphanPages: [], maxClickDepth: 2, nodes: {
+      'https://x.test/': node('https://x.test/', []),
+      'https://x.test/a/': node('https://x.test/a/', []),
+      'https://x.test/b/': node('https://x.test/b/', []),
+      'https://x.test/new/': node('https://x.test/new/', ['https://x.test/a/', 'https://x.test/new/', 'https://x.test/unindexed/']),
+    } };
+    const indexed = new Set(['https://x.test/', 'https://x.test/a/', 'https://x.test/b/']);
+    const imp = new Map([['https://x.test/b/', 50], ['https://x.test/', 10]]);
+    const a = linkAdvice('https://x.test/new/', graph, indexed, imp);
+    expect(a).toEqual({ total: 2, fromIndexed: 1, fromHome: false, suggest: ['https://x.test/b/', 'https://x.test/'] });
+  });
+});
