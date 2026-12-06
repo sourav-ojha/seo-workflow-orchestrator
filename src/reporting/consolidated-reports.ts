@@ -54,6 +54,9 @@ const TECHNICAL_ACTIONS: Record<string, string> = {
   'sitemap.missing_lastmod': 'Emit <lastmod> per URL from the real content change date, not the build time.',
   'security.headers_missing': 'Add the missing response headers at the host or CDN (HSTS, X-Content-Type-Options, Referrer-Policy).',
   'security.tls_unsafe_protocol': 'Disable TLS 1.0/1.1 at the host or CDN.',
+  'index.not_indexed': 'Open the URL in Search Console, read the coverage reason, fix it (quality, internal links, noindex, robots), then request indexing.',
+  'index.canonical_mismatch': 'Google picked another canonical: make the two pages distinct, or align the canonical tag, redirects and internal links to one URL.',
+  'index.inspection_failed': 'The URL Inspection lookup failed; re-run later. This does not mean the page is unindexed.',
   'content.thin': 'Expand the page with useful, specific content (aim above 300 words) or merge it into a stronger page.',
 };
 

@@ -23,6 +23,7 @@ import { CruxAdapter, type CruxQueryResult } from '../performance/crux-adapter.j
 import { inspectPagesArchitectureAndSchemas } from '../architecture/page-inspector.js';
 import type { LinkGraphReport } from '../architecture/types.js';
 import { ONPAGE_RULE_IDS } from '../technical/onpage-rules.js';
+import { inspectUrls, indexingFindings, isIndexingFinding, type IndexStatus } from '../search/inspection/url-inspection.js';
 import type { ParsedSchemaItem } from '../technical/structured-data-types.js';
 import {
   renderConsolidatedMarkdownReport,
@@ -91,6 +92,8 @@ export async function runAuditWorkflow(
   const previousFindings = await readFindings(site);
   let technicalProduced = false;
   let inspectionFindings: TechnicalFinding[] | undefined;
+  let persistedFindings: TechnicalFinding[] = previousFindings;
+  let indexStatuses: IndexStatus[] | undefined;
 
   // Step 1: Discovery
   let urls: string[] = [];
@@ -161,7 +164,7 @@ export async function runAuditWorkflow(
           onLog: reporter?.onLog ? (chunk) => reporter.onLog!('siteone', chunk) : undefined,
         });
         const normalized = normalizeSiteOneReport(toolResult.report, site.site.domain, join('runs', run.manifest.runId, 'raw', 'siteone.json'));
-        const previous = previousFindings.filter((f) => !isInspectionFinding(f));
+        const previous = previousFindings.filter((f) => !isInspectionFinding(f) && !isIndexingFinding(f));
         const visited = new Set((toolResult.report.results as { url?: unknown }[]).map((item) => item?.url).filter((u): u is string => typeof u === 'string').map((u) => {
           try { return new URL(u).toString(); } catch { return ''; }
         }));
@@ -231,11 +234,12 @@ export async function runAuditWorkflow(
   // Persist findings once: SiteOne findings and inspection findings are reconciled independently
   // so neither pass can resolve or duplicate the other's findings.
   if (technicalProduced || inspectionFindings) {
-    const siteOnePart = technicalProduced ? technicalFindings : previousFindings.filter((f) => !isInspectionFinding(f));
+    const siteOnePart = technicalProduced ? technicalFindings : previousFindings.filter((f) => !isInspectionFinding(f) && !isIndexingFinding(f));
     const inspectionPart = inspectionFindings ?? previousFindings.filter(isInspectionFinding);
     if (inspectionFindings) technicalFindings = [...technicalFindings, ...inspectionFindings];
     await store.writeArtifact(run, 'technical-findings.json', { schemaVersion: 1, findings: technicalFindings });
-    await store.writeFindings(site.site.id, [...siteOnePart, ...inspectionPart].sort((x, y) => x.id.localeCompare(y.id)));
+    persistedFindings = [...siteOnePart, ...inspectionPart, ...previousFindings.filter(isIndexingFinding)].sort((x, y) => x.id.localeCompare(y.id));
+    await store.writeFindings(site.site.id, persistedFindings);
   }
 
   // Step 3: Performance (Lab)
@@ -426,6 +430,33 @@ export async function runAuditWorkflow(
           brandTerms: site.search?.brandTerms ?? [],
         });
         steps.push({ name: 'search', status: 'complete', itemCount: opportunities.length });
+
+        // Per-URL indexing status. Non-fatal: a failure here must not hide the search results.
+        if (site.integrations.searchConsole.inspection?.enabled !== false) {
+          try {
+            const maxUrls = site.integrations.searchConsole.inspection?.maxUrls ?? 200;
+            reporter?.onProgress?.('search', `Inspecting indexing status for up to ${Math.min(maxUrls, urls.length)} URLs...`);
+            const inspected = await inspectUrls({ accessToken, property, urls, maxUrls });
+            indexStatuses = inspected.statuses;
+            const fresh = indexingFindings(inspected.statuses, site.site.id);
+            const inspectedUrls = inspected.statuses.filter((st) => st.verdict !== 'ERROR').map((st) => st.url);
+            const reconciled = reconcileFindings(previousFindings.filter(isIndexingFinding), fresh, { auditedUrls: inspectedUrls, completeSite: false });
+            persistedFindings = [...persistedFindings.filter((f) => !isIndexingFinding(f)), ...reconciled].sort((x, y) => x.id.localeCompare(y.id));
+            await store.writeFindings(site.site.id, persistedFindings);
+            technicalFindings = [...technicalFindings, ...reconciled];
+            await store.writeArtifact(run, 'indexing.json', { schemaVersion: 1, property, skipped: inspected.skipped, statuses: inspected.statuses });
+            const failed = inspected.statuses.filter((st) => st.verdict === 'ERROR').length;
+            steps.push({ name: 'indexing', status: failed ? 'partial' : 'complete', itemCount: inspected.statuses.length, ...(failed ? { error: `${failed} URL(s) could not be inspected` } : {}) });
+            if (failed) incompleteDomains.push('indexing');
+            reporter?.onProgress?.('search', `✔ Indexing inspected (${inspected.statuses.length - failed} ok, ${failed} failed, ${inspected.skipped} over cap)`);
+          } catch (err) {
+            const message = redactTokens(err instanceof Error ? err.message : String(err));
+            steps.push({ name: 'indexing', status: 'failed', error: message });
+            incompleteDomains.push('indexing');
+            errors.indexing = message;
+            reporter?.onProgress?.('search', `✖ Indexing inspection failed: ${message}`);
+          }
+        }
       }
 
       if (searchSnapshot) {

@@ -33,6 +33,8 @@ export const siteConfigSchema = z.object({
       enabled: z.boolean().default(false),
       property: z.string().min(1).optional(),
       dataState: z.enum(['final', 'all']).default('final'),
+      /** URL Inspection API: per-URL indexing status. Quota is 2,000/day/property; maxUrls bounds one run. */
+      inspection: z.object({ enabled: z.boolean().default(true), maxUrls: z.number().int().min(1).max(2000).default(200) }).optional(),
     }).optional(),
     crux: z.object({
       enabled: z.boolean().default(false),
