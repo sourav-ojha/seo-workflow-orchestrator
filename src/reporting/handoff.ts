@@ -14,20 +14,35 @@ export interface HandoffInput {
   search?: { snapshot: SearchMetricsSnapshot; runId: string };
   opportunities: Opportunity[];
   clusters: PageCluster[];
-  indexing?: { statuses: IndexStatus[]; runId: string };
+  indexing?: { statuses: IndexStatus[]; runId: string; skipped?: number; quotaExceeded?: boolean };
   findings: TechnicalFinding[];
   cruxStatus?: string;
+  brandTerms?: string[];
 }
 
 /** Wraps bare <tags> in code spans so they survive markdown rendering. */
-const md = (text: string): string => text.replace(/<([a-z][a-z0-9-]*)>/gi, '`<$1>`');
+const md = (text: string): string => text.includes('`') ? text : text.replace(/<([a-z][a-z0-9-]*)>/gi, '`<$1>`');
 
 const SEVERITY_ORDER: Record<string, number> = { critical: 0, warning: 1, info: 2 };
 
-function groupFindings(findings: TechnicalFinding[]): Map<string, TechnicalFinding[]> {
+function groupFindings(findings: TechnicalFinding[]): [string, TechnicalFinding[]][] {
   const groups = new Map<string, TechnicalFinding[]>();
   for (const f of findings) groups.set(f.ruleId, [...(groups.get(f.ruleId) ?? []), f]);
-  return groups;
+  return [...groups].sort((a, b) => (SEVERITY_ORDER[a[1][0]!.severity] ?? 9) - (SEVERITY_ORDER[b[1][0]!.severity] ?? 9) || b[1].length - a[1].length);
+}
+
+function windowDays(s: SearchMetricsSnapshot): number {
+  return Math.round((Date.parse(s.dateRange.endDate) - Date.parse(s.dateRange.startDate)) / 86400000) + 1;
+}
+
+function findingBody(ruleId: string, list: TechnicalFinding[]): string[] {
+  const first = list[0]!;
+  const siteWide = list.length === 1 && !first.url;
+  const body = [`Severity: ${first.severity}, ${siteWide ? 'site-wide' : `${list.length} URL(s)`}.`];
+  if (first.evidence.count && Array.isArray(first.evidence.examples)) body.push(`Affects ${first.evidence.count} URLs, for example: ${(first.evidence.examples as string[]).map((u) => `\`${u}\``).join(', ')}.`);
+  else if (!siteWide) body.push(`URLs: ${list.slice(0, 8).map((f) => `\`${f.url}\``).join(', ')}${list.length > 8 ? `, and ${list.length - 8} more` : ''}.`);
+  body.push(`Action: ${md(technicalAction(ruleId, first.rawEvidenceRef))}`);
+  return body;
 }
 
 /** A developer-facing work list built from the latest audit artifacts. Pure: no I/O. */
@@ -36,73 +51,95 @@ export function renderHandoff(input: HandoffInput): string {
   const open = input.findings.filter((f) => f.status !== 'resolved');
   const statuses = input.indexing?.statuses ?? [];
   const notIndexed = open.filter((f) => f.ruleId === 'index.not_indexed');
-  const otherFindings = open.filter((f) => !f.ruleId.startsWith('index.'));
+  const technical = groupFindings(open.filter((f) => !f.ruleId.startsWith('index.')));
+  const important = technical.filter(([, list]) => list[0]!.severity !== 'info');
+  const housekeeping = technical.filter(([, list]) => list[0]!.severity === 'info');
+  const brandTerms = (input.brandTerms ?? []).map((t) => t.toLowerCase());
+  const isBrand = (q: string | undefined) => !!q && brandTerms.some((t) => q.toLowerCase().includes(t));
 
-  out.push(`# SEO handoff: ${input.site.name}`, '', `${input.site.domain} · generated ${input.generatedAt.slice(0, 10)}`, '');
+  out.push(`# SEO handoff: ${input.site.name}`, '', `${input.site.domain} · generated ${input.generatedAt.slice(0, 10)}. This file is built from the most recent audit data; regenerating it does not fetch new data (run \`pnpm seo audit ${input.site.id}\` first).`, '');
 
   out.push('## Where the site stands');
-  if (input.search) {
-    const s = input.search.snapshot;
-    out.push(`- Search Console ${s.dateRange.startDate} to ${s.dateRange.endDate}: ${s.totals.clicks} clicks, ${s.totals.impressions} impressions, average position ${s.totals.averagePosition.toFixed(1)}.`);
+  const s = input.search?.snapshot;
+  if (s) {
+    out.push(`- Google Search (${s.dateRange.startDate} to ${s.dateRange.endDate}, ${windowDays(s)} days): ${s.totals.clicks} clicks, ${s.totals.impressions} impressions, average position ${s.totals.averagePosition.toFixed(1)}.`);
+    const brandRows = s.byQuery.filter((q) => q.measured && isBrand(q.query));
+    const brandImpr = brandRows.reduce((sum, q) => sum + (q.impressions ?? 0), 0);
+    const brandClicks = brandRows.reduce((sum, q) => sum + (q.clicks ?? 0), 0);
+    if (brandRows.length) out.push(`- Searches for the brand name account for ${brandImpr} of those impressions and ${brandClicks} of the ${s.totals.clicks} clicks, so almost all traffic today is people who already know the site.`);
   } else {
     out.push('- No Search Console data in the latest runs.');
   }
   if (statuses.length) {
-    const indexed = statuses.filter((s) => s.verdict === 'PASS').length;
-    const failed = statuses.filter((s) => s.verdict === 'ERROR').length;
-    out.push(`- Indexing: ${indexed} of ${statuses.length} inspected URLs are indexed${failed ? ` (${failed} could not be checked)` : ''}.`);
+    const ok = statuses.filter((x) => x.verdict === 'PASS').length;
+    const failed = statuses.filter((x) => x.verdict === 'ERROR').length;
+    const excluded = statuses.length - ok - failed - notIndexed.length;
+    out.push(`- Indexing: ${ok} of ${statuses.length} checked URLs are in Google's index, ${notIndexed.length} are not${excluded > 0 ? `, ${excluded} are excluded on purpose (alternate, noindex or redirect)` : ''}${failed ? `, ${failed} could not be checked` : ''}.`);
+    if (input.indexing?.quotaExceeded) out.push('- The indexing check stopped early because Search Console limited requests; the numbers above are incomplete. Run it again tomorrow.');
+    else if (input.indexing?.skipped) out.push(`- ${input.indexing.skipped} more URLs were not checked because of the per-run cap (\`searchConsole.inspection.maxUrls\`).`);
   }
-  if (input.cruxStatus === 'insufficient_data') out.push('- Core Web Vitals field data is unavailable (traffic is below the Chrome UX Report threshold), so rely on lab results for now.');
+  if (input.cruxStatus === 'insufficient_data') out.push('- Google has no real-visitor speed data for this site yet (too little traffic), so page-speed checks come from lab tests only (`pnpm seo audit ' + input.site.id + ' --type performance`).');
   out.push('');
 
   let n = 0;
   out.push('## Work list (in priority order)', '');
-
   const work = (title: string, body: string[]) => { n += 1; out.push(`### ${n}. ${title}`, '', ...body, ''); };
 
   if (notIndexed.length) {
-    const byReason = new Map<string, string[]>();
-    for (const f of notIndexed) byReason.set(String(f.evidence.coverageState ?? f.evidence.verdict ?? 'unknown'), [...(byReason.get(String(f.evidence.coverageState ?? f.evidence.verdict ?? 'unknown')) ?? []), f.url ?? '']);
-    const body = [`Google is not indexing ${notIndexed.length} URL(s) that are in the sitemap. A page that is not indexed cannot rank, so this comes before any on-page tuning.`, ''];
-    for (const [reason, urls] of [...byReason].sort((a, b) => b[1].length - a[1].length)) {
-      body.push(`- **${reason}** (${urls.length}): ${urls.sort().map((u) => `\`${u.replace(input.site.domain.replace(/\/$/, ''), '') || '/'}\``).join(', ')}`);
+    const reasonOf = (f: TechnicalFinding) => String(f.evidence.coverageState ?? f.evidence.verdict ?? 'unknown');
+    const byReason = new Map<string, TechnicalFinding[]>();
+    for (const f of notIndexed) byReason.set(reasonOf(f), [...(byReason.get(reasonOf(f)) ?? []), f]);
+    const body = [`Google is not indexing ${notIndexed.length} audited URL(s). A page that is not indexed cannot rank, so this comes before on-page tuning.`, ''];
+    for (const [reason, list] of [...byReason].sort((a, b) => b[1].length - a[1].length)) {
+      const label = (f: TechnicalFinding) => `\`${(f.url ?? '').replace(input.site.domain.replace(/\/$/, ''), '') || '/'}\`${f.evidence.lastCrawlTime ? ` (last crawled ${String(f.evidence.lastCrawlTime).slice(0, 10)})` : ''}`;
+      body.push(`- **${reason}** (${list.length}): ${list.sort((a, b) => (a.url ?? '').localeCompare(b.url ?? '')).map(label).join(', ')}`);
     }
-    body.push('', `Action: ${technicalAction('index.not_indexed', '')}`, 'Pages "discovered, not indexed" usually need stronger content and more internal links pointing to them. "Unknown to Google" pages may be missing from the sitemap Google last read.');
+    body.push('', `Action: ${md(technicalAction('index.not_indexed', ''))}`, 'On a new, low-authority site, "discovered, not indexed" is common and can take weeks to clear; the levers are internal links from already-indexed pages and clearly useful content. For "unknown to Google" pages, confirm they appear in the sitemap you submitted in Search Console. "Request indexing" in Search Console has a small daily quota, so use it for the pages you care about most.');
     work('Get unindexed pages indexed', body);
   }
 
-  const groups = [...groupFindings(otherFindings)].sort((a, b) => (SEVERITY_ORDER[a[1][0]!.severity] ?? 9) - (SEVERITY_ORDER[b[1][0]!.severity] ?? 9) || b[1].length - a[1].length);
-  for (const [ruleId, list] of groups) {
-    const first = list[0]!;
-    const siteWide = list.length === 1 && !first.url;
-    const body = [`Severity: ${first.severity}, ${siteWide ? 'site-wide' : `${list.length} URL(s)`}.`];
-    if (first.evidence.count && Array.isArray(first.evidence.examples)) body.push(`Affects ${first.evidence.count} URLs, for example: ${(first.evidence.examples as string[]).map((u) => `\`${u}\``).join(', ')}.`);
-    else if (!siteWide) body.push(`URLs: ${list.slice(0, 8).map((f) => `\`${f.url}\``).join(', ')}${list.length > 8 ? `, and ${list.length - 8} more` : ''}.`);
-    body.push(`Action: ${md(technicalAction(ruleId, first.rawEvidenceRef))}`);
-    work(md(first.title.replace(/\s*\(\d+ URLs\)$/, '')), body);
-  }
+  for (const [ruleId, list] of important) work(md(list[0]!.title.replace(/\s*\(\d+ URLs\)$/, '')), findingBody(ruleId, list));
 
   if (input.clusters.length) {
     const ranked = input.clusters.slice(0, 8);
+    const days = s ? windowDays(s) : 90;
+    const gainSum = Number(ranked.reduce((sum, c) => sum + c.estimatedClickGain, 0).toFixed(1));
+    const cover = s ? (() => {
+      const nonBrand = s.byQuery.filter((q) => q.measured && !isBrand(q.query)).reduce((sum, q) => sum + (q.impressions ?? 0), 0);
+      const inTable = ranked.reduce((sum, c) => sum + c.impressions, 0);
+      return nonBrand ? ` These rows cover ${inTable} of ${nonBrand} non-brand impressions.` : '';
+    })() : '';
     work('Align pages with the searches they already get', [
-      'Each row is one page and the non-brand searches Google already shows it for. "Est. gain" is clicks per reporting window if the page reached roughly the top 5 for those queries, using a generic click-rate curve. It is a ranking aid, not a forecast.',
+      `Each row is one page and the non-brand searches Google already shows it for. "Est. clicks gain" is extra clicks per ${days} days if the page's queries reached the bottom of page one, using a generic click-rate curve. Together the rows add up to about ${gainSum} ${gainSum === 1 ? 'click' : 'clicks'}${s ? ` against ${s.totals.clicks} earned in the same period` : ''}: use it to order the work, not as a target.${cover} Title checks use the page's static HTML and only run for queries with 5+ impressions; "photo", "image" and "picture" count as the same word.`,
       '',
       ...renderClustersMarkdown(ranked, 8).slice(1),
-      'Where the check says the title or H1 lacks a word people searched, add the phrase naturally to the title and H1 (and body), keeping each title under about 60 characters.',
+      ...ranked.filter((c) => c.pageText && c.queries.some((q) => q.alignment && !q.alignment.inTitle)).slice(0, 5).flatMap((c) => [`- \`${c.page.replace(input.site.domain.replace(/\/$/, ''), '') || '/'}\` now: title "${c.pageText!.title ?? '(none)'}", H1 "${c.pageText!.h1 ?? '(none)'}"`]),
+      '',
+      'Where the check says the title or H1 lacks a word people searched, work that phrase in naturally and keep the title under about 60 characters. Do not try to cover every query: pick the one or two with the most impressions.',
     ]);
+  }
+
+  if (housekeeping.length) {
+    work('Housekeeping (low impact, quick)', housekeeping.flatMap(([ruleId, list]) => [`**${md(list[0]!.title)}**`, ...findingBody(ruleId, list).map((l) => `- ${l}`), '']));
   }
 
   if (!n) out.push('Nothing actionable found in the latest runs.', '');
 
-  const brand = input.opportunities.filter((o) => o.isBrand);
   out.push('## Leave alone');
-  out.push('- Brand-name searches produce sitelink impressions on pages like `/about/` and `/tools/` with no clicks. That is normal and is excluded from the work list above.');
-  if (brand.length) out.push(`- ${brand.length} brand finding(s) are recorded for reference only.`);
+  const brandPages = new Map<string, number>();
+  if (s) for (const r of s.byQueryAndPage) if (r.measured && isBrand(r.query) && r.page && r.impressions) brandPages.set(r.page, (brandPages.get(r.page) ?? 0) + r.impressions);
+  const topBrand = [...brandPages].filter(([page]) => page.replace(input.site.domain.replace(/\/$/, ''), '') !== '/' && !/^https?:\/\/[^/]+\/?$/.test(page)).sort((a, b) => b[1] - a[1]).slice(0, 4);
+  if (topBrand.length) {
+    const home = input.site.domain.replace(/\/$/, '');
+    out.push(`- Searches for the brand name also show other pages alongside the home page: ${topBrand.map(([page, impr]) => `\`${page.replace(home, '') || '/'}\` (${impr})`).join(', ')}. Those impressions have no click intent, so low click rates on those pages are expected and are excluded from the work list.`);
+  } else {
+    out.push('- Impressions from searches for the brand name are excluded from the work list (no brand terms found in the data).');
+  }
   out.push('');
 
-  out.push('## How to verify', '', '```', `pnpm seo audit ${input.site.id}                 # full audit`, `pnpm seo audit ${input.site.id} --type search   # Search Console, indexing, clusters`, `pnpm seo handoff ${input.site.id}               # regenerate this file`, '```', '');
-  out.push('## Reading these numbers', '', '- Search Console omits rare queries, so a missing query means "not seen", not zero. At low traffic every figure is a weak signal: use it to choose which pages to strengthen, then re-measure.');
-  if (input.search) out.push(`- Search data from run ${input.search.runId}${input.indexing ? `; indexing from run ${input.indexing.runId}` : ''}.`);
+  out.push('## After you ship changes', '', '- Wait 4 to 6 weeks, run `pnpm seo audit ' + input.site.id + '`, then `pnpm seo handoff ' + input.site.id + '`.', '- At this traffic level, judge progress by indexed-page count and by impressions and position for the queries in the table, not by total clicks.', '- This handoff cannot judge backlinks or brand awareness; for a new site those usually matter more than further on-page tuning.', '');
+  out.push('## Reading these numbers', '', '- Search Console omits rare queries, so a missing query means "not seen", not zero.');
+  if (s) out.push(`- Search data covers ${s.dateRange.startDate} to ${s.dateRange.endDate}${input.indexing ? '; indexing was checked in the run that produced it' : ''}.`);
   out.push('');
   return out.join('\n');
 }
@@ -122,7 +159,7 @@ export async function loadHandoffInput(site: SiteConfig, findings: TechnicalFind
   const search = await latestArtifact<SearchMetricsSnapshot>(runsDir, runNames, 'search.json');
   const opps = await latestArtifact<Opportunity[]>(runsDir, runNames, 'opportunities.json');
   const clusters = await latestArtifact<{ clusters: PageCluster[] }>(runsDir, runNames, 'clusters.json');
-  const indexing = await latestArtifact<{ statuses: IndexStatus[] }>(runsDir, runNames, 'indexing.json');
+  const indexing = await latestArtifact<{ statuses: IndexStatus[]; skipped?: number; quotaExceeded?: boolean }>(runsDir, runNames, 'indexing.json');
   const crux = await latestArtifact<{ status?: string }>(runsDir, runNames, 'crux.json');
   return {
     site: { id: site.site.id, name: site.site.name, domain: site.site.domain },
@@ -130,7 +167,8 @@ export async function loadHandoffInput(site: SiteConfig, findings: TechnicalFind
     search: search ? { snapshot: search.value, runId: search.runId } : undefined,
     opportunities: opps?.value ?? [],
     clusters: clusters?.value.clusters ?? [],
-    indexing: indexing ? { statuses: indexing.value.statuses, runId: indexing.runId } : undefined,
+    indexing: indexing ? { statuses: indexing.value.statuses, runId: indexing.runId, skipped: indexing.value.skipped, quotaExceeded: indexing.value.quotaExceeded } : undefined,
+    brandTerms: site.search?.brandTerms ?? [],
     findings,
     cruxStatus: crux?.value.status,
   };

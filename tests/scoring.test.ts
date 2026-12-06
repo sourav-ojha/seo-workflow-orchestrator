@@ -21,14 +21,14 @@ describe('click-gain scoring', () => {
     expect(estimateClickGain(100, 0.5, 0.1)).toBe(0);
     expect(estimateClickGain(100, 0, 0.06)).toBe(6);
   });
-  it('scores striking-distance queries against a top-5 target and honours a custom curve', () => {
+  it('scores deep striking-distance queries against a page-one target and honours a custom curve', () => {
     const s = snap([q('deep', 100, 0, 15), q('near', 100, 0, 4.2)]);
     const opps = detectOpportunities(s, undefined, { strikingDistance: { minImpressions: 10, maxPosition: 40 } }).filter((o) => o.ruleId === 'striking-distance');
     const deep = opps.find((o) => o.target.query === 'deep')!;
     const near = opps.find((o) => o.target.query === 'near')!;
-    expect(deep.estimatedClickGain).toBe(6); // 100 x (0.06 - 0)
+    expect(deep.estimatedClickGain).toBe(2); // 100 x (0.02 - 0): reach the bottom of page one
     expect(near.estimatedClickGain).toBeGreaterThan(0); // target is one rank better than where it sits
     const custom = detectOpportunities(s, undefined, { strikingDistance: { minImpressions: 10, maxPosition: 40 } }, { ctrCurve: [0.5, 0.4, 0.3, 0.2, 0.1, 0.05, 0.04, 0.03, 0.02, 0.01] });
-    expect(custom.filter((o) => o.ruleId === 'striking-distance').find((o) => o.target.query === 'deep')!.estimatedClickGain).toBe(10);
+    expect(custom.filter((o) => o.ruleId === 'striking-distance').find((o) => o.target.query === 'deep')!.estimatedClickGain).toBe(1);
   });
 });

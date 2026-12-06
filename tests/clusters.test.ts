@@ -17,11 +17,11 @@ describe('page query clusters', () => {
       row('photo pixel checker', 'https://x.test/check/', 8, 12),
       row('x brand', 'https://x.test/about/', 300, 3),
     ]), { brandTerms: ['brand'] });
-    expect(c.map((x) => x.page)).toEqual(['https://x.test/yt/', 'https://x.test/check/']);
-    const yt = c[0]!;
+    expect(c.map((x) => x.page).sort()).toEqual(['https://x.test/check/', 'https://x.test/yt/']);
+    const yt = c.find((x) => x.page.endsWith('/yt/'))!;
     expect(yt.queries.map((q) => q.query)).toEqual(['youtube thumbnail resizer', 'youtube thumbnail resize']);
     expect(yt.impressions).toBe(41); // 35 + 6, the cross-page impressions of a query follow the query
-    expect(yt.estimatedClickGain).toBeGreaterThan(0);
+    expect(yt.estimatedClickGain).toBeGreaterThan(0); // only the position-15 query counts; the position-34 one is too deep
   });
 
   it('is deterministic regardless of input order', () => {

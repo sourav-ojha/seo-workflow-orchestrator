@@ -140,3 +140,12 @@ Read-only findings: `detectOpportunities(current, prior, configOverrides?)` is c
 - A 90-day window smooths noise but delays seeing the effect of a change; keep `windowDays` per site and compare same-length windows only.
 - Thresholds that low produce noisy opportunities; mark them `confidence: 'low'` below the default thresholds so reports can sort them.
 - Cannot validate against real GSC data here (`.seo-data` is gitignored).
+
+## Orchestrator improvements (2026-12-06)
+
+- `--type technical` now runs the full inspection pipeline (was SiteOne only); workflow lifecycle no longer resolves site-wide findings on partial crawls.
+- URL Inspection API indexing status (`index.*` findings, `indexing.json`), capped by `searchConsole.inspection.maxUrls` (default 200).
+- Estimated click gain per opportunity and per page cluster (generic CTR curve, `search.ctrCurve` override). Treat as an ordering aid.
+- Page query clusters with a title/H1 check against the static HTML (`clusters.json`).
+- `seo handoff <site> [--out file]` generates the developer work list; `--sites-dir` / `--data-dir` relocate config and output.
+- Known gaps: inbound internal-link counts per unindexed page, per-item effort estimates, canonical-URL normalisation inside clusters, SSRF guard on alignment fetches (local CLI), clusters with custom `searchFn` runners.

@@ -13,16 +13,16 @@ export function expectedCtr(position: number, curve: readonly number[] = DEFAULT
   return 0.001;
 }
 
-/** Position a striking-distance query is assumed to reach with focused work (a conservative top-5). */
-export const STRIKING_TARGET_POSITION = 5;
+/** Deep queries are credited with reaching the bottom of page one, not the top 5. */
+export const STRIKING_TARGET_POSITION = 10;
 
 /** Clicks per window that closing the gap between the observed and the expected CTR would add. */
 export function estimateClickGain(impressions: number, currentCtr: number, targetCtr: number): number {
   return Math.max(0, Math.round(impressions * (targetCtr - currentCtr) * 10) / 10);
 }
 
-/** Gain from moving a query to a top-5 slot (or one rank up if it already ranks above 5). */
+/** Gain from reaching page one (position 10) from deeper, or moving up one rank from within page one. */
 export function strikingGain(impressions: number, ctr: number, position: number, curve?: readonly number[]): number {
-  const target = Math.max(1, Math.min(STRIKING_TARGET_POSITION, Math.floor(position) - 1));
+  const target = position > STRIKING_TARGET_POSITION ? STRIKING_TARGET_POSITION : Math.max(1, Math.floor(position) - 1);
   return estimateClickGain(impressions, ctr, expectedCtr(target, curve));
 }

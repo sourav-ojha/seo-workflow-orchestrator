@@ -41,10 +41,10 @@ function alignmentNote(a: PageCluster['queries'][number]['alignment']): string {
 const cell = (text: string): string => text.replace(/\|/g, '\\|').replace(/</g, '&lt;');
 
 export function renderClustersMarkdown(clusters: PageCluster[], limit = 8): string[] {
-  const lines: string[] = ['### Page query clusters (non-brand)', '| Page | Impr. | Best pos. | Est. gain | Leading queries (title check) |', '|---|---|---|---|---|'];
+  const lines: string[] = ['### Page query clusters (non-brand)', '| Page | Impr. | Best pos. | Est. clicks gain | Leading queries (title check, 5+ impressions) |', '|---|---|---|---|---|'];
   for (const c of clusters.slice(0, limit)) {
     const qs = c.queries.slice(0, 4).map((q) => `${cell(q.query)} (${q.impressions}${q.alignment ? `; ${alignmentNote(q.alignment)}` : ''})`).join('<br>');
-    lines.push(`| ${cell(c.page)} | ${c.impressions} | ${c.bestPosition} | +${c.estimatedClickGain} | ${qs} |`);
+    lines.push(`| ${cell(c.page)} | ${c.impressions} | ${c.bestPosition} | +${c.estimatedClickGain.toFixed(1)} | ${qs} |`);
   }
   lines.push('');
   return lines;

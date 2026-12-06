@@ -4,6 +4,8 @@ import { strikingGain } from './opportunities/scoring.js';
 export interface ClusterQuery { query: string; impressions: number; clicks: number; position: number; alignment?: QueryAlignment }
 export interface PageCluster {
   page: string;
+  /** Title and H1 as served in the static HTML, when the page could be fetched. */
+  pageText?: PageTextFacts;
   impressions: number;
   clicks: number;
   bestPosition: number;
@@ -20,7 +22,10 @@ export interface QueryAlignment {
 }
 export interface PageTextFacts { title: string | null; h1: string | null; description: string | null }
 
-const MAX_GAIN_POSITION = 40;
+const MAX_GAIN_POSITION = 20;
+const MIN_GAIN_IMPRESSIONS = 3;
+/** Queries below this volume are listed but not title-checked: too little signal to rewrite a title for. */
+const MIN_ALIGNMENT_IMPRESSIONS = 5;
 
 function isBrand(query: string, brandTerms: string[]): boolean {
   const q = query.toLowerCase();
@@ -52,8 +57,8 @@ export function buildClusters(snapshot: SearchMetricsSnapshot, options: { brandT
     cluster.impressions += totalImpressions;
     cluster.clicks += totalClicks;
     cluster.bestPosition = Math.min(cluster.bestPosition, primary.position);
-    // Queries deeper than page 4 are noise for planning, so they add no estimated gain.
-    if (weightedPosition <= MAX_GAIN_POSITION) cluster.estimatedClickGain += strikingGain(totalImpressions, totalClicks / Math.max(1, totalImpressions), weightedPosition, options.ctrCurve);
+    // Only page-1/2 queries with a few impressions add estimated gain; deeper or rarer ones are noise.
+    if (weightedPosition <= MAX_GAIN_POSITION && totalImpressions >= MIN_GAIN_IMPRESSIONS) cluster.estimatedClickGain += strikingGain(totalImpressions, totalClicks / Math.max(1, totalImpressions), weightedPosition, options.ctrCurve);
     cluster.queries.push({ query, impressions: totalImpressions, clicks: totalClicks, position: Number(weightedPosition.toFixed(1)) });
     clusters.set(primary.page, cluster);
   }
@@ -90,8 +95,12 @@ function stem(word: string): string {
     }
   }
   // Drop a final "e" on both singular and plural forms: size/sizes, file/files, resize/resizer.
-  return w.length > 3 && w.endsWith('e') ? w.slice(0, -1) : w;
+  w = w.length > 3 && w.endsWith('e') ? w.slice(0, -1) : w;
+  return SYNONYMS.get(w) ?? w;
 }
+
+/** Words Google treats as interchangeable for these tools. */
+const SYNONYMS = new Map([['photo', 'image'], ['picture', 'image'], ['pic', 'image'], ['photograph', 'image'], ['img', 'image']]);
 
 function termPairs(query: string): { stem: string; word: string }[] {
   const seen = new Map<string, string>();
@@ -134,7 +143,9 @@ export function attachAlignment(clusters: PageCluster[], factsByPage: Map<string
   for (const cluster of clusters) {
     const facts = factsByPage.get(cluster.page);
     if (!facts) continue;
+    cluster.pageText = facts;
     for (const q of cluster.queries.slice(0, perCluster)) {
+      if (q.impressions < MIN_ALIGNMENT_IMPRESSIONS) continue;
       const a = alignQuery(q.query, facts);
       if (a) q.alignment = a;
     }
