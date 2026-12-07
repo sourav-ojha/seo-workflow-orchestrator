@@ -128,6 +128,7 @@ jobs:
         if: always()
         with:
           name: seo-audit-data
+          include-hidden-files: true # .seo-data is a dot-folder; v4 skips those by default
           path: |
             .seo-data/
             handoff.md
