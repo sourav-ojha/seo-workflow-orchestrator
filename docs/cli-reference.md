@@ -6,6 +6,8 @@ The `seo` CLI provides commands for site configuration, automated technical and 
 
 - `-V, --version`: Output version number
 - `-h, --help`: Display help for command
+- `--sites-dir <path>`: Directory with site YAML files (env `SEO_SITES_DIR`, default `./sites`)
+- `--data-dir <path>`: Directory for run output, overrides `storage.path` (env `SEO_DATA_DIR`). Search Console credentials are read from the same directory.
 
 ## Exit Codes
 
@@ -112,7 +114,7 @@ seo discover sites/sizetune.yaml --url-list urls.txt
 
 ### `seo audit <siteId>`
 
-Runs an SEO audit workflow. If `--type` is omitted, executes the full orchestrated multi-domain workflow.
+Runs an SEO audit workflow. If `--type` is omitted, executes the full orchestrated multi-domain workflow. `--type technical` runs the same pipeline without lab performance and Search Console (SiteOne crawl, on-page rules, redirects, link graph, schemas). `--type search` runs Search Console opportunities, per-URL indexing status (URL Inspection API), page query clusters and the title/H1 check.
 
 ```bash
 # Full orchestrated audit
@@ -175,6 +177,14 @@ seo report sizetune --format csv
 
 - **Options**:
   - `--format <format>`: Report format (`markdown`, `json`, or `csv`, default: `markdown`)
+
+### `seo handoff <siteId>`
+
+Writes a developer-facing markdown work list from the newest artifacts of each kind (search, indexing, clusters, findings), in priority order: unindexed pages, technical findings, then pages whose title/H1 lack words they already rank for.
+
+```bash
+seo handoff sizetune --out handoff.md
+```
 
 ### `seo prune <site>`
 

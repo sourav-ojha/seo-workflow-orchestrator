@@ -1,13 +1,24 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runAuditWorkflow, type WorkflowReporter } from '../src/workflow/runner.js';
 import { SiteOneAdapter } from '../src/technical/siteone-adapter.js';
 import * as perfAdapter from '../src/technical/performance-adapter.js';
+import * as inspector from '../src/architecture/page-inspector.js';
 import type { SiteConfig } from '../src/config/schema.js';
 
 const tempDirs: string[] = [];
+beforeEach(() => {
+  // Never hit the network from workflow unit tests.
+  vi.spyOn(inspector, 'inspectPagesArchitectureAndSchemas').mockResolvedValue({
+    linkGraph: { totalPages: 0, orphanPages: [], maxClickDepth: 0, nodes: {} },
+    schemas: [],
+    pages: [],
+    findings: [],
+    unreachable: [],
+  });
+});
 afterEach(async () => {
   vi.restoreAllMocks();
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
@@ -84,7 +95,7 @@ describe('Audit Workflow Orchestration', () => {
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
     expect(manifest.status).toBe('complete');
     const stepNames = manifest.steps.map((s: { name: string }) => s.name);
-    expect(stepNames).toEqual(['discover', 'technical', 'performance', 'search', 'normalize', 'snapshot', 'report']);
+    expect(stepNames).toEqual(['discover', 'technical', 'architecture', 'performance', 'search', 'normalize', 'snapshot', 'report']);
     expect(manifest.steps.every((s: { status: string }) => s.status === 'complete')).toBe(true);
 
     // Verify persisted artifacts
@@ -264,7 +275,7 @@ describe('Audit Workflow Orchestration', () => {
       options.onLog?.('crawling url...');
       return {
         version: '9.1.0',
-        report: { crawler: {}, results: [], summary: { items: [] }, tables: {} },
+        report: { crawler: {}, results: [{ url: 'https://sizetune.com/' }], summary: { items: [] }, tables: {} },
         rawReportPath: join(options.outputDir, 'raw', 'siteone.json'),
       };
     });
@@ -359,5 +370,21 @@ describe('Audit Workflow Orchestration', () => {
     expect(events.some((e) => e.includes('⚠ SiteOne crawl completed with partial results'))).toBe(true);
     expect(events.some((e) => e.includes('⚠ Unlighthouse audit completed with partial results'))).toBe(true);
     expect(events.some((e) => e.includes('⚠ Search opportunities evaluated with partial results'))).toBe(true);
+  });
+
+  it('skips CrUX without failing the run when no API key is configured', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'seo-workflow-'));
+    tempDirs.push(root);
+    vi.stubEnv('GOOGLE_CRUX_API_KEY', '');
+    vi.stubEnv('CRUX_API_KEY', '');
+    const site = createMockSite(root, {
+      integrations: { crux: { enabled: true, formFactor: 'ALL_FORM_FACTORS' } },
+      audits: { technical: false, performance: false, searchPerformance: false },
+    });
+    const result = await runAuditWorkflow(site, { discoveryFn: vi.fn().mockResolvedValue(['https://sizetune.com/']) });
+    vi.unstubAllEnvs();
+    expect(result.status).toBe('complete');
+    const manifest = JSON.parse(await readFile(join(root, 'sizetune', 'runs', result.runId, 'manifest.json'), 'utf8'));
+    expect(manifest.steps.find((st: { name: string }) => st.name === 'crux')?.status).toBe('skipped');
   });
 });

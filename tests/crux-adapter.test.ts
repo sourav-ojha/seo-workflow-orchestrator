@@ -83,7 +83,7 @@ describe('CruxAdapter', () => {
 
     // Verify correct URL and params sent to CrUX API
     expect(mockFetch).toHaveBeenCalledTimes(1);
-    const [requestUrl, requestInit] = mockFetch.mock.calls[0];
+    const [requestUrl, requestInit] = mockFetch.mock.calls[0]!;
     expect(requestUrl).toContain('chromeuxreport.googleapis.com');
     expect(requestUrl).toContain('key=test-api-key');
     const body = JSON.parse(requestInit.body);
@@ -132,7 +132,7 @@ describe('CruxAdapter', () => {
     expect(result.metrics?.lcpMs).toBe(2200);
     expect(result.metrics?.cls).toBe(0.05);
     expect(mockFetch).toHaveBeenCalledTimes(2);
-    const secondCallBody = JSON.parse(mockFetch.mock.calls[1][1].body);
+    const secondCallBody = JSON.parse(mockFetch.mock.calls[1]![1].body);
     expect(secondCallBody.origin).toBe('https://vulncon.in');
     expect(secondCallBody.url).toBeUndefined();
   });
@@ -175,7 +175,7 @@ describe('CruxAdapter', () => {
     });
 
     expect(mockFetch).toHaveBeenCalledTimes(1);
-    const [requestUrl, requestInit] = mockFetch.mock.calls[0];
+    const [requestUrl, requestInit] = mockFetch.mock.calls[0]!;
     expect(requestUrl).not.toContain('key=');
     expect(requestInit.headers.Authorization).toBe('Bearer oauth-access-token-123');
   });

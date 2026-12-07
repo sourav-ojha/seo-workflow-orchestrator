@@ -51,6 +51,7 @@ describe('CLI site commands', () => {
       site: { id: 'example', name: 'Example', domain: 'https://example.test/' },
       discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 5 },
       storage: { type: 'local', path: '.seo-data' },
+      integrations: { linkGraph: { enabled: false }, structuredData: { enabled: false } },
     }));
     const urlList = join(result.cwd, 'urls.txt');
     await writeFile(urlList, 'https://example.test/\nhttps://evil.test/\n');
@@ -104,7 +105,8 @@ describe('CLI site commands', () => {
     const runIds = await readdir(join(result.cwd, '.seo-data', 'example', 'runs'));
     const runPath = join(result.cwd, '.seo-data', 'example', 'runs', runIds[0]!);
     const manifest = JSON.parse(await readFile(join(runPath, 'manifest.json'), 'utf8'));
-    expect(manifest).toMatchObject({ status: 'complete', steps: [{ name: 'discover', status: 'complete' }, { name: 'technical', status: 'complete' }] });
+    expect(manifest.status).toBe('complete');
+    expect(manifest.steps).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'discover', status: 'complete' }), expect.objectContaining({ name: 'technical', status: 'complete' })]));
     expect(await readFile(join(runPath, 'raw', 'siteone.json'), 'utf8')).toContain('canonical mismatch');
     expect(await readFile(join(runPath, 'report.md'), 'utf8')).toContain(`runs/${runIds[0]}/raw/siteone.json`);
 
@@ -125,7 +127,7 @@ describe('CLI site commands', () => {
     const result = await runInTemp();
     await mkdir(join(result.cwd, 'sites'));
     const configPath = join(result.cwd, 'sites', 'empty.yaml');
-    await writeFile(configPath, stringify({ version: 1, site: { id: 'empty', name: 'Empty', domain: 'https://example.test/' }, discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 1 }, storage: { type: 'local', path: '.seo-data' } }));
+    await writeFile(configPath, stringify({ version: 1, site: { id: 'empty', name: 'Empty', domain: 'https://example.test/' }, discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 1 }, storage: { type: 'local', path: '.seo-data' }, integrations: { linkGraph: { enabled: false }, structuredData: { enabled: false } } }));
     const urlList = join(result.cwd, 'urls.txt');
     await writeFile(urlList, 'https://example.test/\n');
     const binary = join(result.cwd, 'fake-siteone');
@@ -139,13 +141,14 @@ describe('CLI site commands', () => {
     expect(JSON.parse(await readFile(join(result.cwd, '.seo-data', 'empty', 'runs', emptyRun, 'manifest.json'), 'utf8')).status).toBe('complete');
 
     const failedConfig = join(result.cwd, 'sites', 'failed.yaml');
-    await writeFile(failedConfig, stringify({ version: 1, site: { id: 'failed', name: 'Failed', domain: 'https://example.test/' }, discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 1 }, storage: { type: 'local', path: '.seo-data' } }));
+    await writeFile(failedConfig, stringify({ version: 1, site: { id: 'failed', name: 'Failed', domain: 'https://example.test/' }, discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 1 }, storage: { type: 'local', path: '.seo-data' }, integrations: { linkGraph: { enabled: false }, structuredData: { enabled: false } } }));
     await writeFile(binary, `#!/usr/bin/env node\nif (process.argv.includes('--version')) { console.log('SiteOne 9.1'); } else { console.log('crawler failed'); process.exit(7); }\n`);
     const failed = spawnSync(process.execPath, [tsxPath, cliPath, 'audit', 'failed', '--type', 'technical', '--url-list', urlList], { cwd: result.cwd, encoding: 'utf8', env });
     expect(failed.status).toBe(1);
     const failedRun = (await readdir(join(result.cwd, '.seo-data', 'failed', 'runs')))[0]!;
     const failedManifest = JSON.parse(await readFile(join(result.cwd, '.seo-data', 'failed', 'runs', failedRun, 'manifest.json'), 'utf8'));
-    expect(failedManifest).toMatchObject({ status: 'failed', steps: [{ name: 'discover', status: 'complete' }, { name: 'technical', status: 'failed' }] });
+    expect(failedManifest.status).toBe('failed');
+    expect(failedManifest.steps).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'discover', status: 'complete' }), expect.objectContaining({ name: 'technical', status: 'failed' })]));
   });
 
   it('runs, persists, and compares bounded lab performance audits through the CLI', async () => {
@@ -264,7 +267,7 @@ describe('CLI site commands', () => {
       discovery: { sitemap: { enabled: false, urls: [] }, maxPages: 2 },
       storage: { type: 'local', path: '.seo-data' },
       audits: { technical: true, performance: true, searchPerformance: false },
-      integrations: { siteone: { enabled: true }, unlighthouse: { enabled: true, strategy: ['mobile'] } },
+      integrations: { siteone: { enabled: true }, unlighthouse: { enabled: true, strategy: ['mobile'] }, linkGraph: { enabled: false }, structuredData: { enabled: false } },
     }));
     const urlList = join(result.cwd, 'urls.txt');
     await writeFile(urlList, 'https://sample.test/\n');
@@ -311,8 +314,8 @@ describe('CLI site commands', () => {
     // 4. Verbose run for specific typed audits (--type technical -v and --type performance -v)
     const techVerbose = spawnSync(process.execPath, [tsxPath, cliPath, 'audit', 'sample', '--type', 'technical', '--url-list', urlList, '-v'], { cwd: result.cwd, encoding: 'utf8', env });
     expect(techVerbose.status).toBe(0);
-    expect(techVerbose.stdout).toContain('[1/2] Discovering in-scope URLs for sample...');
-    expect(techVerbose.stdout).toContain('[2/2] Running SiteOne technical crawl...');
+    expect(techVerbose.stdout).toContain('[1/4] Discovering in-scope URLs for sample...');
+    expect(techVerbose.stdout).toContain('[2/4] Running SiteOne technical crawl...');
     expect(techVerbose.stdout).toContain('[siteone] crawling sample.test');
     expect(techVerbose.stdout).toContain('Audit complete.');
 

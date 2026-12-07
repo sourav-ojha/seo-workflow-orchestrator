@@ -14,8 +14,9 @@ import { parseUrlList } from './discovery/url-list.js';
 import { LocalRunStore } from './storage/local-run-store.js';
 import { applyUrlFilters } from './discovery/filters.js';
 import { inspectTools } from './tools/check.js';
-import { loadSiteConfig } from './config/sites.js';
-import { readFindings, runTechnicalAudit } from './technical/audit.js';
+import { loadSiteConfig, sitesDirectory } from './config/sites.js';
+import { loadHandoffInput, renderHandoff } from './reporting/handoff.js';
+import { readFindings } from './technical/audit.js';
 import { renderCsvReport, renderJsonReport, renderMarkdownReport } from './technical/reports.js';
 import { compareLatestPerformance, runPerformanceAuditForSite } from './technical/performance-audit.js';
 import { runAuditWorkflow, type WorkflowReporter } from './workflow/runner.js';
@@ -27,7 +28,14 @@ import { validatePropertyFormat, verifyPropertyAccess } from './search/credentia
 import { redactTokens } from './search/credentials/redact.js';
 import { handlePruneCommand } from './commands/prune.js';
 
-const cli = new Command().name('seo').description('Local SEO workflow orchestrator').version('0.1.0');
+const cli = new Command().name('seo').description('Local SEO workflow orchestrator').version('0.1.0')
+  .option('--sites-dir <path>', 'directory with site YAML files (env SEO_SITES_DIR, default ./sites)')
+  .option('--data-dir <path>', 'directory for run output, overrides storage.path (env SEO_DATA_DIR)')
+  .hook('preAction', (command) => {
+    const opts = command.optsWithGlobals<{ sitesDir?: string; dataDir?: string }>();
+    if (opts.sitesDir) process.env.SEO_SITES_DIR = opts.sitesDir;
+    if (opts.dataDir) process.env.SEO_DATA_DIR = opts.dataDir;
+  });
 cli.command('init').description('Create a starter site configuration').action(async () => {
   const path = resolve('sites/sizetune.yaml');
   await mkdir('sites', { recursive: true });
@@ -43,7 +51,7 @@ config.command('validate <file>').action(async (file: string) => {
 });
 const sites = cli.command('sites');
 sites.command('list').description('List configured sites').action(async () => {
-  const directory = resolve('sites');
+  const directory = sitesDirectory();
   try {
     const files = (await readdir(directory)).filter((file) => /\.ya?ml$/i.test(file));
     for (const file of files) {
@@ -57,7 +65,7 @@ sites.command('list').description('List configured sites').action(async () => {
   }
 });
 sites.command('show <id>').description('Show a configured site').action(async (id: string) => {
-  const directory = resolve('sites');
+  const directory = sitesDirectory();
   let files: string[];
   try { files = (await readdir(directory)).filter((file) => /\.ya?ml$/i.test(file)); }
   catch (error) {
@@ -299,9 +307,19 @@ cli.command('audit <siteId>')
         }
 
         if (options.type === 'technical') {
-          const result = await runTechnicalAudit(site, options.urlList, reporter);
-          console.log(`Audit ${result.status}. Run: ${result.runId}. Findings: ${result.findings.length}`);
-          if (result.status !== 'complete' && result.error) { console.error(result.error); process.exitCode = 1; }
+          // Same pipeline as the full audit minus lab performance and Search Console, so the
+          // on-page rules, redirect checks, link graph and schema validation run, not only SiteOne.
+          const technicalConfig: SiteConfig = {
+            ...site,
+            audits: { technical: true, performance: false, searchPerformance: false },
+          };
+          const result = await runAuditWorkflow(technicalConfig, undefined, options.urlList, reporter);
+          console.log(`Audit ${result.status}. Run: ${result.runId}. Findings: ${result.technicalFindings.length}`);
+          if (result.status !== 'complete') {
+            console.error(`Incomplete domains: ${result.incompleteDomains.join(', ')}`);
+            for (const [domain, err] of Object.entries(result.errors)) console.error(`  - ${domain}: ${err}`);
+            process.exitCode = 1;
+          }
           return;
         }
 
@@ -395,6 +413,17 @@ cli.command('report <siteId>').description('Render the latest technical findings
       else if (format === 'markdown' || format === 'md') console.log(renderMarkdownReport(findings));
       else if (format === 'csv') process.stdout.write(renderCsvReport(findings));
       else { console.error(`Unsupported report format: ${options.format}`); process.exitCode = 2; }
+    } catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }
+  });
+cli.command('handoff <siteId>').description('Write a developer handoff (markdown work list) from the latest audit artifacts')
+  .option('--out <path>', 'write to a file instead of stdout')
+  .action(async (siteId: string, options: { out?: string }) => {
+    try {
+      const site = await loadSiteConfig(siteId);
+      const input = await loadHandoffInput(site, await readFindings(site));
+      const markdown = renderHandoff(input);
+      if (options.out) { await writeFile(resolve(options.out), markdown); console.log(`Handoff written to ${resolve(options.out)}`); }
+      else process.stdout.write(markdown);
     } catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; }
   });
 cli.command('prune <site>')

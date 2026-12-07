@@ -81,6 +81,22 @@ describe('Consolidated Reports', () => {
     ],
   };
 
+  it('keeps brand opportunities out of the action plan and counts', () => {
+    const base = mockReportData.opportunities[0]!;
+    const data: ConsolidatedReportData = {
+      ...mockReportData,
+      opportunities: [base, { ...base, id: 'opp_brand', title: "Low CTR on high-impression query: 'sizetune'", target: { query: 'sizetune' }, isBrand: true }],
+    };
+    const md = renderConsolidatedMarkdownReport(data);
+    expect(md).not.toContain("| Low CTR on high-impression query: 'sizetune'");
+    expect(md).toContain('(+1 brand, informational)');
+    const json = JSON.parse(renderConsolidatedJsonReport(data));
+    expect(json.actionPlan.some((a: { title: string }) => a.title.includes("'sizetune'"))).toBe(false);
+    expect(json.summary.opportunitiesCount).toBe(1);
+    expect(json.summary.brandOpportunitiesCount).toBe(1);
+    expect(json.opportunities).toHaveLength(2); // raw data keeps the brand finding
+  });
+
   it('renders consolidated Markdown report with executive summary, technical, performance, search, and action plan', () => {
     const md = renderConsolidatedMarkdownReport(mockReportData);
 

@@ -1,6 +1,8 @@
 name: SEO Audit CI
 
 on:
+  schedule:
+    - cron: '17 5 * * 1' # weekly, Monday 05:17 UTC
   workflow_dispatch:
     inputs:
       site:
@@ -15,6 +17,7 @@ jobs:
   seo-audit:
     name: Execute SEO Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Check out repository
@@ -35,6 +38,60 @@ jobs:
       - name: Build orchestrator
         run: pnpm run build
 
+      - name: Run unit tests
+        run: pnpm test
+
+      - name: Install SiteOne crawler
+        run: pnpm setup:tools
+
+      # Fail in seconds, with names, instead of after a 10-minute audit.
+      - name: Check required secrets
+        env:
+          GSC_TOKEN_JSON: ${{ secrets.GSC_TOKEN_JSON }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_CRUX_API_KEY: ${{ secrets.GOOGLE_CRUX_API_KEY }}
+        run: |
+          missing=""
+          for name in GSC_TOKEN_JSON GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing (Settings > Secrets and variables > Actions). Search Console cannot refresh its token without them."
+            exit 1
+          fi
+          if [ -z "${GOOGLE_CRUX_API_KEY}" ]; then
+            echo "::warning::GOOGLE_CRUX_API_KEY is not set; Chrome UX Report field data will be skipped."
+          fi
+
+      # Restore the previous run's data so finding lifecycle (new/open/resolved),
+      # `seo compare`, and Search Console decline rules have a baseline.
+      - name: Restore audit baseline
+        id: baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .seo-data
+            !.seo-data/**/credentials
+          key: seo-data-${{ github.event.inputs.site || 'sizetune' }}-${{ github.run_id }}
+          restore-keys: |
+            seo-data-${{ github.event.inputs.site || 'sizetune' }}-
+
+      # sites/sizetune.yaml enables Search Console, which reads a stored OAuth token file.
+      # Create the GSC_TOKEN_JSON secret from .seo-data/<site>/credentials/gsc-oauth.json.
+      - name: Restore Search Console credentials
+        env:
+          GSC_TOKEN_JSON: ${{ secrets.GSC_TOKEN_JSON }}
+        run: |
+          SITE_ID="${{ github.event.inputs.site || 'sizetune' }}"
+          if [ -z "${GSC_TOKEN_JSON}" ]; then
+            echo "::error::GSC_TOKEN_JSON secret is not set; the Search Console step would fail."
+            exit 1
+          fi
+          mkdir -p ".seo-data/${SITE_ID}/credentials"
+          umask 077
+          printf '%s' "${GSC_TOKEN_JSON}" > ".seo-data/${SITE_ID}/credentials/gsc-oauth.json"
+
       - name: Mask credentials
         run: |
           if [ -n "${{ secrets.GOOGLE_CLIENT_ID }}" ]; then
@@ -49,18 +106,48 @@ jobs:
         env:
           GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_CRUX_API_KEY: ${{ secrets.GOOGLE_CRUX_API_KEY }}
         run: |
           SITE_ID="${{ github.event.inputs.site || 'sizetune' }}"
           echo "Starting audit workflow for site: ${SITE_ID}"
           pnpm run seo audit "${SITE_ID}"
+
+      # Works from the artifacts of the run above, including a partial one.
+      - name: Write developer handoff
+        if: always()
+        run: |
+          SITE_ID="${{ github.event.inputs.site || 'sizetune' }}"
+          if pnpm run seo handoff "${SITE_ID}" --out handoff.md; then
+            cat handoff.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Could not generate the handoff (no usable audit data)."
+          fi
 
       - name: Upload SEO audit artifacts
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: seo-audit-data
-          path: .seo-data/
+          include-hidden-files: true # .seo-data is a dot-folder; v4 skips those by default
+          path: |
+            .seo-data/
+            handoff.md
+            !.seo-data/**/credentials/**
           retention-days: 30
+
+      - name: Remove credentials
+        if: always()
+        run: rm -rf .seo-data/*/credentials
+
+      # Saved even when the audit was partial so the next run has a baseline for finding lifecycle.
+      - name: Save audit baseline
+        if: always() && steps.baseline.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .seo-data
+            !.seo-data/**/credentials
+          key: seo-data-${{ github.event.inputs.site || 'sizetune' }}-${{ github.run_id }}
 
       - name: Publish failure manifest
         if: failure()

@@ -82,6 +82,9 @@ Defines third-party tool configurations:
 
 - `searchConsole.enabled` (boolean, default: false): Enables Google Search Console evaluation during workflow runs.
 - `searchConsole.property` (string): Google Search Console property URI (e.g. `sc-domain:example.com` or `https://example.com/`).
+- `searchConsole.inspection.enabled` (boolean, default: true): Check per-URL indexing status with the URL Inspection API (needs only the `webmasters.readonly` scope).
+- `searchConsole.inspection.maxUrls` (number, default: 200): URLs inspected per run, in alphabetical order. Google allows 2,000 per day per property; a sustained 429 stops the run and is reported as quota exceeded.
+- `search.ctrCurve` (10 numbers between 0 and 1, optional): Expected click-through rate for organic positions 1–10, replacing the built-in curve used for estimated click gain.
 
 ---
 

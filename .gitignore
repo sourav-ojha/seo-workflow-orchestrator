@@ -4,3 +4,4 @@ bin/
 .seo-data/
 .env*
 !.env.example
+tmp/

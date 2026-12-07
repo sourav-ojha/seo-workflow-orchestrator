@@ -20,7 +20,12 @@ import { detectOpportunities } from '../search/opportunities/rules.js';
 import type { Opportunity } from '../search/opportunities/types.js';
 import { redactTokens } from '../search/credentials/redact.js';
 import { CruxAdapter, type CruxQueryResult } from '../performance/crux-adapter.js';
-import { inspectPagesArchitectureAndSchemas, type LinkGraphReport } from '../architecture/page-inspector.js';
+import { inspectPagesArchitectureAndSchemas } from '../architecture/page-inspector.js';
+import type { LinkGraphReport } from '../architecture/types.js';
+import { ONPAGE_RULE_IDS } from '../technical/onpage-rules.js';
+import { buildClusters, attachAlignment, type PageCluster } from '../search/clusters.js';
+import { fetchPageTextFacts } from '../search/page-facts.js';
+import { inspectUrls, indexingFindings, isIndexingFinding } from '../search/inspection/url-inspection.js';
 import type { ParsedSchemaItem } from '../technical/structured-data-types.js';
 import {
   renderConsolidatedMarkdownReport,
@@ -30,7 +35,7 @@ import {
 import { renderCsvReport } from '../technical/reports.js';
 
 export interface WorkflowReporter {
-  onProgress?: (step: 'discover' | 'technical' | 'performance' | 'search', message: string) => void;
+  onProgress?: (step: 'discover' | 'technical' | 'architecture' | 'performance' | 'search', message: string) => void;
   onLog?: (source: 'siteone' | 'unlighthouse' | 'search' | 'discovery', chunk: string) => void;
 }
 
@@ -54,6 +59,12 @@ export interface WorkflowResult {
   crux?: CruxQueryResult;
   linkGraph?: LinkGraphReport;
   schemas?: ParsedSchemaItem[];
+}
+
+/** Findings produced by the HTML inspection pass (not by SiteOne). Reconciled separately. */
+const INSPECTION_RULE_IDS = new Set<string>(['seo.og_image_missing', ...ONPAGE_RULE_IDS]);
+function isInspectionFinding(finding: TechnicalFinding): boolean {
+  return finding.ruleId.startsWith('seo.schema_') || INSPECTION_RULE_IDS.has(finding.ruleId);
 }
 
 function formatDate(date: Date): string {
@@ -80,9 +91,15 @@ export async function runAuditWorkflow(
   let cruxResult: CruxQueryResult | undefined;
   let linkGraphReport: LinkGraphReport | undefined;
   let schemasList: ParsedSchemaItem[] = [];
+  const previousFindings = await readFindings(site);
+  let technicalProduced = false;
+  let inspectionFindings: TechnicalFinding[] | undefined;
+  let persistedFindings: TechnicalFinding[] = previousFindings;
+  let clusters: PageCluster[] = [];
 
   // Step 1: Discovery
   let urls: string[] = [];
+  let completeSitemapScope = false;
   reporter?.onProgress?.('discover', `[1/4] Discovering in-scope URLs for ${site.site.id}...`);
   try {
     if (customRunners?.discoveryFn) {
@@ -94,6 +111,13 @@ export async function runAuditWorkflow(
           ? await discoverFromSitemaps(site.discovery.sitemap.urls, site.site.domain, site.discovery.maxPages, site.discovery.include, site.discovery.exclude)
           : [];
       urls = applyUrlFilters([...new Set(candidates.map((c) => c.url))], site.discovery.include, site.discovery.exclude).slice(0, site.discovery.maxPages);
+      // Absence of a finding may only resolve site-wide findings when the whole sitemap was in scope.
+      completeSitemapScope = !urlListPath
+        && site.discovery.sitemap.enabled
+        && site.discovery.include.length === 0
+        && site.discovery.exclude.length === 0
+        && candidates.length < site.discovery.maxPages
+        && urls.length === candidates.length;
     }
 
     if (!urls.length) {
@@ -142,12 +166,18 @@ export async function runAuditWorkflow(
           onLog: reporter?.onLog ? (chunk) => reporter.onLog!('siteone', chunk) : undefined,
         });
         const normalized = normalizeSiteOneReport(toolResult.report, site.site.domain, join('runs', run.manifest.runId, 'raw', 'siteone.json'));
-        const previous = await readFindings(site);
-        technicalFindings = reconcileFindings(previous, normalized.findings, { auditedUrls: urls, completeSite: true });
-        steps.push({ name: 'technical', status: 'complete', itemCount: technicalFindings.length });
+        const previous = previousFindings.filter((f) => !isInspectionFinding(f) && !isIndexingFinding(f));
+        const visited = new Set((toolResult.report.results as { url?: unknown }[]).map((item) => item?.url).filter((u): u is string => typeof u === 'string').map((u) => {
+          try { return new URL(u).toString(); } catch { return ''; }
+        }));
+        const auditedUrls = urls.filter((u) => visited.has(u));
+        const crawlComplete = auditedUrls.length === urls.length;
+        technicalFindings = reconcileFindings(previous, normalized.findings, { auditedUrls, completeSite: crawlComplete && completeSitemapScope });
+        technicalStatus = crawlComplete ? 'complete' : 'partial';
+        if (!crawlComplete) incompleteDomains.push('technical');
+        steps.push({ name: 'technical', status: technicalStatus, itemCount: technicalFindings.length, ...(crawlComplete ? {} : { error: 'SiteOne did not return results for every requested URL; lifecycle resolution was withheld.' }) });
       }
-      await store.writeArtifact(run, 'technical-findings.json', { schemaVersion: 1, findings: technicalFindings });
-      await store.writeFindings(site.site.id, technicalFindings);
+      technicalProduced = true;
       if (technicalStatus === 'partial') {
         reporter?.onProgress?.('technical', `⚠ SiteOne crawl completed with partial results (${technicalFindings.length} findings)`);
       } else {
@@ -166,26 +196,52 @@ export async function runAuditWorkflow(
   }
 
   // Step 2b: Architecture & Structured Data (JSON-LD) Validation
-  if (site.integrations?.linkGraph?.enabled !== false || site.integrations?.structuredData?.enabled !== false) {
+  if (site.audits?.technical !== false && (site.integrations?.linkGraph?.enabled !== false || site.integrations?.structuredData?.enabled !== false)) {
     try {
       const inspection = await inspectPagesArchitectureAndSchemas({
         urls,
         origin: site.site.domain,
         siteId: site.site.id,
+        sitemapUrls: site.discovery.sitemap.enabled ? site.discovery.sitemap.urls : [],
       });
       linkGraphReport = inspection.linkGraph;
       schemasList = inspection.schemas;
       await store.writeArtifact(run, 'links.json', linkGraphReport);
-      if (inspection.findings.length > 0) {
-        technicalFindings = [...technicalFindings, ...inspection.findings];
-        await store.writeArtifact(run, 'technical-findings.json', { schemaVersion: 1, findings: technicalFindings });
-        await store.writeFindings(site.site.id, technicalFindings);
+      const reachableUrls = urls.filter((u) => !inspection.unreachable.some((p) => p.url === u));
+      inspectionFindings = reconcileFindings(
+        previousFindings.filter(isInspectionFinding),
+        inspection.findings,
+        { auditedUrls: reachableUrls, completeSite: inspection.unreachable.length === 0 },
+      );
+      if (inspection.unreachable.length > 0) {
+        const detail = inspection.unreachable.slice(0, 5).map((p) => `${p.url} (${p.reason})`).join('; ');
+        steps.push({ name: 'architecture', status: 'partial', itemCount: inspection.findings.length, error: `${inspection.unreachable.length} page(s) unreachable: ${detail}` });
+        incompleteDomains.push('architecture');
+        reporter?.onProgress?.('architecture', `⚠ Architecture & schemas analyzed with ${inspection.unreachable.length} unreachable page(s); link graph may be incomplete`);
+      } else {
+        steps.push({ name: 'architecture', status: 'complete', itemCount: inspection.findings.length });
+        reporter?.onProgress?.('architecture', `✔ Architecture & schemas analyzed (${linkGraphReport.orphanPages.length} orphans, ${schemasList.length} schemas)`);
       }
-      reporter?.onProgress?.('architecture', `✔ Architecture & schemas analyzed (${linkGraphReport.orphanPages.length} orphans, ${schemasList.length} schemas)`);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      reporter?.onProgress?.('architecture', `⚠ Architecture & schema inspection skipped: ${message}`);
+      steps.push({ name: 'architecture', status: 'failed', error: message });
+      incompleteDomains.push('architecture');
+      errors.architecture = message;
+      reporter?.onProgress?.('architecture', `⚠ Architecture & schema inspection failed: ${message}`);
     }
+  } else {
+    steps.push({ name: 'architecture', status: 'skipped' });
+  }
+
+  // Persist findings once: SiteOne findings and inspection findings are reconciled independently
+  // so neither pass can resolve or duplicate the other's findings.
+  if (technicalProduced || inspectionFindings) {
+    const siteOnePart = technicalProduced ? technicalFindings : previousFindings.filter((f) => !isInspectionFinding(f) && !isIndexingFinding(f));
+    const inspectionPart = inspectionFindings ?? previousFindings.filter(isInspectionFinding);
+    if (inspectionFindings) technicalFindings = [...technicalFindings, ...inspectionFindings];
+    await store.writeArtifact(run, 'technical-findings.json', { schemaVersion: 1, findings: technicalFindings });
+    persistedFindings = [...siteOnePart, ...inspectionPart, ...previousFindings.filter(isIndexingFinding)].sort((x, y) => x.id.localeCompare(y.id));
+    await store.writeFindings(site.site.id, persistedFindings);
   }
 
   // Step 3: Performance (Lab)
@@ -197,6 +253,9 @@ export async function runAuditWorkflow(
         ? 'desktop'
         : 'mobile';
     let perfConfigFingerprint = `${perfStrategy}-${site.discovery.maxPages}`;
+    if (Array.isArray(configuredStrategies) && configuredStrategies.length > 1) {
+      reporter?.onProgress?.('performance', `ℹ Multiple strategies configured (${configuredStrategies.join(', ')}); the full audit runs ${perfStrategy} only. Run 'seo audit ${site.site.id} --type performance --strategy desktop' for the other.`);
+    }
     reporter?.onProgress?.('performance', `[3/4] Running Unlighthouse performance audit (${perfStrategy})...`);
     try {
       let perfStatus: 'complete' | 'partial' = 'complete';
@@ -256,9 +315,13 @@ export async function runAuditWorkflow(
   }
 
   // Step 3b: Google CrUX (Field Data)
-  if (site.integrations?.crux?.enabled) {
+  const cruxApiKey = site.integrations?.crux?.apiKey || process.env.GOOGLE_CRUX_API_KEY || process.env.CRUX_API_KEY;
+  if (site.integrations?.crux?.enabled && !cruxApiKey) {
+    // The CrUX API rejects unauthenticated calls; a missing key is configuration, not a failed audit.
+    steps.push({ name: 'crux', status: 'skipped' });
+    reporter?.onProgress?.('performance', '⚠ CrUX enabled but no GOOGLE_CRUX_API_KEY set; skipping field data');
+  } else if (site.integrations?.crux?.enabled) {
     try {
-      const cruxApiKey = site.integrations.crux.apiKey || process.env.GOOGLE_CRUX_API_KEY || process.env.CRUX_API_KEY;
       const cruxAdapter = new CruxAdapter();
       cruxResult = await cruxAdapter.query({
         url: site.site.domain,
@@ -268,10 +331,14 @@ export async function runAuditWorkflow(
         formFactor: site.integrations.crux.formFactor ?? 'ALL_FORM_FACTORS',
       });
       await store.writeArtifact(run, 'crux.json', cruxResult);
+      steps.push({ name: 'crux', status: 'complete' });
       reporter?.onProgress?.('performance', `✔ CrUX field data evaluated (${cruxResult.status})`);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      reporter?.onProgress?.('performance', `⚠ CrUX field data query skipped: ${message}`);
+      steps.push({ name: 'crux', status: 'failed', error: message });
+      incompleteDomains.push('crux');
+      errors.crux = message;
+      reporter?.onProgress?.('performance', `⚠ CrUX field data query failed: ${message}`);
     }
   }
 
@@ -295,11 +362,14 @@ export async function runAuditWorkflow(
         const accessToken = await tokenManager.getValidAccessToken(site.site.id);
         const property = site.integrations.searchConsole.property ?? `sc-domain:${new URL(site.site.domain).hostname}`;
 
-        const now = new Date();
-        const endDate = formatDate(new Date(now.getTime() - 2 * 24 * 3600 * 1000)); // 2 days ago for final GSC data
-        const startDate = formatDate(new Date(now.getTime() - 30 * 24 * 3600 * 1000));
-        const priorEndDate = formatDate(new Date(now.getTime() - 31 * 24 * 3600 * 1000));
-        const priorStartDate = formatDate(new Date(now.getTime() - 59 * 24 * 3600 * 1000));
+        const windowDays = site.search?.windowDays ?? 28;
+        const day = 24 * 3600 * 1000;
+        const end = new Date(Date.now() - 2 * day); // 2 days ago for final GSC data
+        const endDate = formatDate(end);
+        const startDate = formatDate(new Date(end.getTime() - (windowDays - 1) * day));
+        const priorEnd = new Date(end.getTime() - windowDays * day);
+        const priorEndDate = formatDate(priorEnd);
+        const priorStartDate = formatDate(new Date(priorEnd.getTime() - (windowDays - 1) * day));
 
         const adapter = new SearchConsoleAdapter();
         const currentQueryRes = await adapter.query({
@@ -358,8 +428,53 @@ export async function runAuditWorkflow(
           rawByPage: priorPageRes.rows,
         });
 
-        opportunities = detectOpportunities(searchSnapshot, priorSnapshot);
+        opportunities = detectOpportunities(searchSnapshot, priorSnapshot, site.search?.opportunities, {
+          brandTerms: site.search?.brandTerms ?? [],
+          ctrCurve: site.search?.ctrCurve,
+        });
         steps.push({ name: 'search', status: 'complete', itemCount: opportunities.length });
+
+        // Query clusters per page, with a check of whether each page's own text uses the searched words.
+        // Isolated so a clustering problem can never discard the search results above.
+        try {
+          clusters = buildClusters(searchSnapshot, { brandTerms: site.search?.brandTerms ?? [], ctrCurve: site.search?.ctrCurve });
+          try {
+            attachAlignment(clusters, await fetchPageTextFacts(clusters.slice(0, 10).map((c) => c.page)));
+          } catch {
+            // alignment is optional context
+          }
+          await store.writeArtifact(run, 'clusters.json', { schemaVersion: 1, clusters });
+        } catch (err) {
+          reporter?.onProgress?.('search', `⚠ Query clusters skipped: ${redactTokens(err instanceof Error ? err.message : String(err))}`);
+        }
+
+        // Per-URL indexing status. Non-fatal: a failure here must not hide the search results.
+        if (site.integrations.searchConsole.inspection?.enabled !== false) {
+          try {
+            const maxUrls = site.integrations.searchConsole.inspection?.maxUrls ?? 200;
+            reporter?.onProgress?.('search', `Inspecting indexing status for up to ${Math.min(maxUrls, urls.length)} URLs...`);
+            const inspected = await inspectUrls({ accessToken, property, urls, maxUrls });
+            const fresh = indexingFindings(inspected.statuses, site.site.id);
+            const inspectedUrls = inspected.statuses.filter((st) => st.verdict !== 'ERROR').map((st) => st.url);
+            const reconciled = reconcileFindings(previousFindings.filter(isIndexingFinding), fresh, { auditedUrls: inspectedUrls, completeSite: false });
+            persistedFindings = [...persistedFindings.filter((f) => !isIndexingFinding(f)), ...reconciled].sort((x, y) => x.id.localeCompare(y.id));
+            await store.writeFindings(site.site.id, persistedFindings);
+            technicalFindings = [...technicalFindings, ...reconciled];
+            await store.writeArtifact(run, 'indexing.json', { schemaVersion: 1, property, skipped: inspected.skipped, quotaExceeded: inspected.quotaExceeded, statuses: inspected.statuses });
+            const failed = inspected.statuses.filter((st) => st.verdict === 'ERROR').length;
+            const incomplete = failed > 0 || inspected.quotaExceeded || inspected.skipped > 0;
+            const note = inspected.quotaExceeded ? 'Search Console quota exceeded; remaining URLs were not inspected' : failed ? `${failed} URL(s) could not be inspected` : `${inspected.skipped} URL(s) over the inspection cap were not inspected`;
+            steps.push({ name: 'indexing', status: incomplete ? 'partial' : 'complete', itemCount: inspected.statuses.length, ...(incomplete ? { error: note } : {}) });
+            if (incomplete) incompleteDomains.push('indexing');
+            reporter?.onProgress?.('search', `✔ Indexing inspected (${inspected.statuses.length - failed} ok, ${failed} failed, ${inspected.skipped} over cap)`);
+          } catch (err) {
+            const message = redactTokens(err instanceof Error ? err.message : String(err));
+            steps.push({ name: 'indexing', status: 'failed', error: message });
+            incompleteDomains.push('indexing');
+            errors.indexing = message;
+            reporter?.onProgress?.('search', `✖ Indexing inspection failed: ${message}`);
+          }
+        }
       }
 
       if (searchSnapshot) {
@@ -402,7 +517,11 @@ export async function runAuditWorkflow(
   steps.push({ name: 'snapshot', status: 'complete' });
 
   // Step 7: Report
-  const finalStatus: 'complete' | 'partial' | 'failed' = incompleteDomains.length ? 'partial' : 'complete';
+  const attempted = steps.filter((step) => !['discover', 'crux', 'normalize', 'snapshot', 'report'].includes(step.name) && step.status !== 'skipped');
+  // Every domain that ran failed: report a failed run, not a partial one.
+  const finalStatus: 'complete' | 'partial' | 'failed' = attempted.length > 0 && attempted.every((step) => step.status === 'failed')
+    ? 'failed'
+    : incompleteDomains.length ? 'partial' : 'complete';
   const reportData = {
     site: { id: site.site.id, name: site.site.name, domain: site.site.domain },
     runId: run.manifest.runId,
@@ -416,6 +535,7 @@ export async function runAuditWorkflow(
     performanceMetrics: performanceRecords,
     searchSnapshot,
     opportunities,
+    clusters,
     crux: cruxResult,
     linkGraph: linkGraphReport,
     schemas: schemasList,

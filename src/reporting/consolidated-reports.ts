@@ -2,6 +2,7 @@ import type { TechnicalFinding } from '../technical/siteone-normalizer.js';
 import type { LabMetricRecord } from '../technical/performance-normalizer.js';
 import type { SearchMetricsSnapshot } from '../search/normalizer/types.js';
 import type { Opportunity } from '../search/opportunities/types.js';
+import type { PageCluster } from '../search/clusters.js';
 import type { CruxQueryResult } from '../performance/crux-types.js';
 import type { LinkGraphReport } from '../architecture/types.js';
 import type { ParsedSchemaItem } from '../technical/structured-data-types.js';
@@ -19,6 +20,7 @@ export interface ConsolidatedReportData {
   performanceMetrics: LabMetricRecord[];
   searchSnapshot?: SearchMetricsSnapshot;
   opportunities: Opportunity[];
+  clusters?: PageCluster[];
   crux?: CruxQueryResult;
   linkGraph?: LinkGraphReport;
   schemas?: ParsedSchemaItem[];
@@ -27,6 +29,60 @@ export interface ConsolidatedReportData {
 function csvEscape(val: unknown): string {
   const str = typeof val === 'string' ? val : JSON.stringify(val ?? '');
   return `"${str.replaceAll('"', '""')}"`;
+}
+
+function alignmentNote(a: PageCluster['queries'][number]['alignment']): string {
+  if (!a) return '';
+  if (a.inTitle) return 'title ok';
+  return `title lacks: ${a.missingInTitle.join(', ') || 'phrase'}${a.inH1 === false ? '; H1 lacks it too' : ''}`;
+}
+
+/** Non-brand queries grouped under the page that earns their impressions. */
+const cell = (text: string): string => text.replace(/\|/g, '\\|').replace(/</g, '&lt;');
+
+export function renderClustersMarkdown(clusters: PageCluster[], limit = 8): string[] {
+  const lines: string[] = ['### Page query clusters (non-brand)', '| Page | Impr. | Best pos. | Est. clicks gain | Leading queries (title check, 5+ impressions) |', '|---|---|---|---|---|'];
+  for (const c of clusters.slice(0, limit)) {
+    const qs = c.queries.slice(0, 4).map((q) => `${cell(q.query)} (${q.impressions}${q.alignment ? `; ${alignmentNote(q.alignment)}` : ''})`).join('<br>');
+    lines.push(`| ${cell(c.page)} | ${c.impressions} | ${c.bestPosition} | +${c.estimatedClickGain.toFixed(1)} | ${qs} |`);
+  }
+  lines.push('');
+  return lines;
+}
+
+const TECHNICAL_ACTIONS: Record<string, string> = {
+  'http.temporary_redirect': 'Change the redirect to a permanent 301/308 at the host or framework level; verify with `curl -sI <url>`.',
+  'http.redirect_chain': 'Point links, sitemap and the first redirect straight at the final URL so there is one hop.',
+  'http.redirect': 'Update internal links and the sitemap to the final URL so users and crawlers skip the redirect.',
+  'http.not_found': 'Restore the page, 301 it to the closest replacement, or remove internal links and sitemap entries pointing to it.',
+  'http.status_error': 'Fix the server error for this URL, then re-run the audit to confirm a 200.',
+  'http.request_failed': 'Check the URL is reachable from outside (DNS, TLS, firewall, bot protection) and re-run.',
+  'seo.canonical_not_self': 'Make the canonical tag point to the URL actually served, or fix the redirect that changes it.',
+  'seo.canonical_missing': 'Add a self-referencing <link rel="canonical"> to the page head.',
+  'seo.canonical_mismatch': 'Point the canonical at the same host as the page; check for staging or www/non-www leaks.',
+  'seo.title_length': 'Rewrite the title to roughly 20–60 characters with the primary phrase near the start.',
+  'seo.title_missing': 'Add a unique <title> that names the page topic.',
+  'seo.title_duplicate': 'Give each page its own title; find the template default that repeats.',
+  'seo.description_length': 'Rewrite the meta description to roughly 70–160 characters that sells the click.',
+  'seo.meta_description_missing': 'Add a unique meta description (70–160 characters).',
+  'seo.meta_description_duplicate': 'Write a distinct description per page; find the template default that repeats.',
+  'seo.heading_structure': 'Use exactly one H1 and keep heading levels in order.',
+  'seo.noindex': 'Remove noindex if the page should rank; otherwise drop it from the sitemap.',
+  'seo.robots_disallowed': 'Allow the path in robots.txt if it should be indexed.',
+  'seo.og_image_missing': 'Add og:image (1200×630) so shared links render a preview.',
+  'seo.schema_malformed': 'Fix the JSON-LD syntax; validate in the Rich Results Test.',
+  'seo.schema_missing_required': 'Add the missing required properties to the structured data.',
+  'sitemap.missing_lastmod': 'Emit <lastmod> per URL from the real content change date, not the build time.',
+  'security.headers_missing': 'Add the missing response headers at the host or CDN (HSTS, X-Content-Type-Options, Referrer-Policy).',
+  'security.tls_unsafe_protocol': 'Disable TLS 1.0/1.1 at the host or CDN.',
+  'index.not_indexed': 'Open the URL in Search Console, read the coverage reason, fix it (quality, internal links, noindex, robots), then request indexing.',
+  'index.canonical_mismatch': 'Google picked another canonical: make the two pages distinct, or align the canonical tag, redirects and internal links to one URL.',
+  'index.inspection_failed': 'The URL Inspection lookup failed; re-run later. This does not mean the page is unindexed.',
+  'content.thin': 'Expand the page with useful, specific content (aim above 300 words) or merge it into a stronger page.',
+};
+
+export function technicalAction(ruleId: string, rawEvidenceRef: string): string {
+  return TECHNICAL_ACTIONS[ruleId] ?? `Review ${ruleId}: inspect raw evidence ${rawEvidenceRef}.`;
 }
 
 export function renderOpportunitiesCsvReport(opportunities: Opportunity[]): string {
@@ -83,7 +139,7 @@ export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): 
     `- Technical Issues: ${data.technicalFindings.length} (${data.technicalFindings.filter((f) => f.severity === 'critical').length} critical, ${data.technicalFindings.filter((f) => f.severity === 'warning').length} warning, ${data.technicalFindings.filter((f) => f.severity === 'info').length} info)`,
     `- Lab Performance Routes Audited: ${data.performanceMetrics.length}`,
     `- Search Performance: ${data.searchSnapshot ? `${data.searchSnapshot.totals.clicks} clicks, ${data.searchSnapshot.totals.impressions} impressions, ${(data.searchSnapshot.totals.ctr * 100).toFixed(2)}% CTR` : 'Not configured or skipped'}`,
-    `- Actionable Opportunities Identified: ${data.opportunities.length}`,
+    `- Actionable Opportunities Identified: ${data.opportunities.filter((o) => !o.isBrand).length}${data.opportunities.some((o) => o.isBrand) ? ` (+${data.opportunities.filter((o) => o.isBrand).length} brand, informational)` : ''}`,
     ''
   );
 
@@ -182,13 +238,17 @@ export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): 
       lines.push('|---|---|---|---|---|');
       const topQueries = [...data.searchSnapshot.byQuery]
         .filter((q) => q.measured)
-        .sort((a, b) => (b.clicks ?? 0) - (a.clicks ?? 0))
+        .sort((a, b) => (b.clicks ?? 0) - (a.clicks ?? 0) || (b.impressions ?? 0) - (a.impressions ?? 0))
         .slice(0, 10);
       for (const q of topQueries) {
         lines.push(`| ${q.query} | ${q.clicks ?? 0} | ${q.impressions ?? 0} | ${((q.ctr ?? 0) * 100).toFixed(2)}% | ${q.position?.toFixed(1) ?? '-'} |`);
       }
       lines.push('');
     }
+  }
+
+  if (data.clusters?.length) {
+    lines.push(...renderClustersMarkdown(data.clusters, 8));
   }
 
   // Consolidated Action Plan
@@ -213,12 +273,13 @@ export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): 
       impact: f.severity === 'critical' ? 'High' : f.severity === 'warning' ? 'Medium' : 'Low',
       effort: 'Low',
       target: f.url ?? 'Site-wide',
-      recommendedAction: `Resolve technical issue (${f.ruleId}): inspect raw evidence ${f.rawEvidenceRef}.`,
+      recommendedAction: technicalAction(f.ruleId, f.rawEvidenceRef),
     });
   }
 
-  // Add search opportunities
-  for (const opp of data.opportunities) {
+  // Add search opportunities (brand queries are informational, never action items)
+  const rankedOpps = data.opportunities.filter((o) => !o.isBrand).sort((a, b) => (b.estimatedClickGain ?? -1) - (a.estimatedClickGain ?? -1) || a.id.localeCompare(b.id));
+  for (const opp of rankedOpps) {
     const target = opp.target.query
       ? `Query: '${opp.target.query}'`
       : opp.target.page
@@ -229,7 +290,7 @@ export function renderConsolidatedMarkdownReport(data: ConsolidatedReportData): 
     actionItems.push({
       priority: opp.confidence === 'high' ? 'high' : opp.confidence === 'medium' ? 'medium' : 'low',
       category: 'Search',
-      item: opp.title,
+      item: opp.estimatedClickGain !== undefined ? `${opp.title} (est. +${opp.estimatedClickGain} clicks/window)` : opp.title,
       impact: opp.confidence === 'high' ? 'High' : opp.confidence === 'medium' ? 'Medium' : 'Low',
       effort: 'Medium',
       target,
@@ -258,9 +319,9 @@ export function renderConsolidatedJsonReport(data: ConsolidatedReportData): stri
       category: 'technical',
       title: f.title,
       target: f.url ?? 'site-wide',
-      recommendedAction: `Resolve ${f.ruleId}`,
+      recommendedAction: technicalAction(f.ruleId, f.rawEvidenceRef),
     })),
-    ...data.opportunities.map((o) => ({
+    ...data.opportunities.filter((o) => !o.isBrand).map((o) => ({
       priority: o.confidence === 'high' ? 'high' : 'medium',
       category: 'search',
       title: o.title,
@@ -280,7 +341,8 @@ export function renderConsolidatedJsonReport(data: ConsolidatedReportData): stri
       auditedCount: data.auditedCount,
       technicalFindingsCount: data.technicalFindings.length,
       performanceMetricsCount: data.performanceMetrics.length,
-      opportunitiesCount: data.opportunities.length,
+      opportunitiesCount: data.opportunities.filter((o) => !o.isBrand).length,
+      brandOpportunitiesCount: data.opportunities.filter((o) => o.isBrand).length,
       incompleteDomains: data.incompleteDomains,
     },
     technical: data.technicalFindings,

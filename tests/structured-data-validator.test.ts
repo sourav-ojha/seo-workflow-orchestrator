@@ -36,8 +36,8 @@ describe('StructuredDataValidator', () => {
     const result = validateStructuredDataAndSocial(vulnconEventHtml, 'https://vulncon.in/events/vulncon2027');
 
     expect(result.schemas).toHaveLength(1);
-    expect(result.schemas[0].type).toBe('Event');
-    expect(result.schemas[0].valid).toBe(true);
+    expect(result.schemas[0]!.type).toBe('Event');
+    expect(result.schemas[0]!.valid).toBe(true);
 
     expect(result.openGraph.title).toBe('VULNCON 2027');
     expect(result.openGraph.image).toBe('https://vulncon.in/logo.png');
@@ -79,7 +79,7 @@ describe('StructuredDataValidator', () => {
     `;
 
     const result = validateStructuredDataAndSocial(invalidEventHtml, 'https://vulncon.in/invalid-event');
-    expect(result.schemas[0].valid).toBe(false);
+    expect(result.schemas[0]!.valid).toBe(false);
     expect(result.findings.some((f) => f.ruleId === 'seo.schema_missing_required')).toBe(true);
   });
 

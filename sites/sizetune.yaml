@@ -17,6 +17,17 @@ integrations:
   searchConsole:
     enabled: true
     property: sc-domain:sizetune.com
+  crux:
+    enabled: true # needs GOOGLE_CRUX_API_KEY; low-traffic origins often return insufficient_data
+search:
+  brandTerms:
+    - sizetune
+  windowDays: 90
+  opportunities:
+    highImpressionsLowCtr: { minImpressions: 30 }
+    strikingDistance: { minImpressions: 4, maxPosition: 40 }
+    highImpressionsLowClicks: { minImpressions: 100 }
+    cannibalizationCandidate: { minQueryImpressions: 30 }
 audits:
   technical: true
   performance: true
