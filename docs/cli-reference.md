@@ -79,6 +79,14 @@ seo tools check
 - Checks Google Search Console API connectivity
 - **Exit Code**: `0` if all available, `1` if any required tool is missing.
 
+### `seo auth check <siteId>`
+
+Verifies Search Console access without running an audit, using a service account if configured (otherwise stored OAuth). Prints the auth method and whether the configured property is accessible; on failure prints the failing stage (`auth`, `list` or `access`) and the properties the credentials can see. Exits 1 on failure.
+
+```bash
+GSC_SERVICE_ACCOUNT_JSON="$(cat key.json)" seo auth check sizetune
+```
+
 ### `seo auth gsc <siteId>`
 
 Manages Google Search Console OAuth credentials for a site.

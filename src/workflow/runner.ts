@@ -11,8 +11,7 @@ import { reconcileFindings } from '../technical/findings.js';
 import { readFindings } from '../technical/audit.js';
 import { runPerformanceAudit } from '../technical/performance-adapter.js';
 import { normalizeLabReport, type LabMetricRecord } from '../technical/performance-normalizer.js';
-import { FileOAuthCredentialStore } from '../search/credentials/file-store.js';
-import { TokenManager } from '../search/credentials/token-manager.js';
+import { resolveSearchAccessToken } from '../search/credentials/service-account.js';
 import { SearchConsoleAdapter } from '../search/adapter/gsc-adapter.js';
 import { normalizeSearchData } from '../search/normalizer/normalizer.js';
 import type { SearchMetricsSnapshot } from '../search/normalizer/types.js';
@@ -355,11 +354,8 @@ export async function runAuditWorkflow(
         steps.push({ name: 'search', status: res.status, itemCount: opportunities.length });
         if (res.status === 'partial') incompleteDomains.push('search');
       } else {
-        const credStore = new FileOAuthCredentialStore(site.storage.path);
-        const clientId = process.env.GOOGLE_CLIENT_ID ?? '';
-        const clientSecret = process.env.GOOGLE_CLIENT_SECRET ?? '';
-        const tokenManager = new TokenManager(credStore, { clientId, clientSecret });
-        const accessToken = await tokenManager.getValidAccessToken(site.site.id);
+        const { accessToken, method } = await resolveSearchAccessToken(site.storage.path, site.site.id);
+        reporter?.onProgress?.('search', `  Search Console auth: ${method}`);
         const property = site.integrations.searchConsole.property ?? `sc-domain:${new URL(site.site.domain).hostname}`;
 
         const windowDays = site.search?.windowDays ?? 28;
