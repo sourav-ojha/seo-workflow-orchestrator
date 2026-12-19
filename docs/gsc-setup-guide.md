@@ -4,6 +4,23 @@ This guide walks you through setting up Google Search Console authentication for
 
 ---
 
+## 0. Recommended: Service Account (no consent screen, no expiry)
+
+OAuth refresh tokens issued by an app in **Testing** mode expire after 7 days, and moving the app to Production can pull you towards Google's verification process. A service account avoids all of that and is the right choice for CI.
+
+1. In your Google Cloud project, enable the **Search Console API**.
+2. IAM & Admin > Service Accounts > create one, then Keys > Add key > JSON. Download the file.
+3. In Search Console, open the property > Settings > Users and permissions > Add user. Paste the service account's `client_email` and give it **Restricted** (read-only) access. A domain property (`sc-domain:...`) works too.
+4. Provide the key, in this order of precedence:
+   - `GSC_SERVICE_ACCOUNT_JSON`: the full JSON as an environment variable (GitHub: repository secret of the same name),
+   - `GOOGLE_APPLICATION_CREDENTIALS`: path to the JSON file,
+   - `.seo-data/<site>/credentials/gsc-service-account.json` (keep it `chmod 600`; `.seo-data` is git-ignored).
+5. Run `pnpm seo audit <site> --type search`. The progress output prints `Search Console auth: service-account`.
+
+If a service-account key is found it is used and the OAuth files and `GOOGLE_CLIENT_*` variables are ignored. `seo auth gsc` remains available as the OAuth fallback.
+
+Note: organization policies (`iam.disableServiceAccountKeyCreation`) can block key creation in Google Workspace projects.
+
 ## 1. Architecture & Security Overview
 
 * **Read-Only Scope:** Uses `https://www.googleapis.com/auth/webmasters.readonly`. The CLI can never modify site settings, submit sitemaps, or mutate Search Console data.
