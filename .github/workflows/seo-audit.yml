@@ -138,9 +138,22 @@ jobs:
           SITE_ID="${{ github.event.inputs.site || 'sizetune' }}"
           if pnpm run seo handoff "${SITE_ID}" --out handoff.md; then
             cat handoff.md >> "$GITHUB_STEP_SUMMARY"
+            # Also print to the job log: step summaries are not readable via the API,
+            # and artifacts need a separate download.
+            echo "::group::Developer handoff"
+            cat handoff.md
+            echo "::endgroup::"
           else
             echo "::warning::Could not generate the handoff (no usable audit data)."
           fi
+
+      - name: Print search opportunities
+        if: always()
+        run: |
+          SITE_ID="${{ github.event.inputs.site || 'sizetune' }}"
+          echo "::group::Search opportunities"
+          pnpm run seo opportunities "${SITE_ID}" || echo "::warning::No search opportunities available."
+          echo "::endgroup::"
 
       - name: Upload SEO audit artifacts
         uses: actions/upload-artifact@v4
