@@ -19,7 +19,16 @@ OAuth refresh tokens from an app in **Testing** mode expire after 7 days, and pu
 If a key is found it is used and the OAuth files and `GOOGLE_CLIENT_*` variables are ignored.
 
 ### 0.2 Grant the account access to the property
-The normal route is Search Console > Settings > Users and permissions > Add user, pasting the service account's `client_email`. **For service accounts this form often fails with "email not found" / `UpdateUserPermissionError`** even though the account exists. (Check existence with `curl https://www.googleapis.com/robot/v1/metadata/x509/<client_email>`: 200 means it exists.) Do not keep retrying the form. Make the account an owner of the verified domain through the **Site Verification API** instead:
+The normal route is Search Console > Settings > Users and permissions > Add user, pasting the service account's `client_email`. **For a brand-new service account this form can fail with "email not found" / `UpdateUserPermissionError`** even though the account exists. (Check existence with `curl https://www.googleapis.com/robot/v1/metadata/x509/<client_email>`: 200 means it exists.)
+
+What worked for `sizetune.com`, in order:
+1. The Add user form failed repeatedly ("email not found").
+2. The key was used once (the audit got a 403), and the account was made an owner via the Site Verification API (below). Search Console's Ownership history then showed "Ownership was delegated".
+3. **After that, the Add user form accepted the same email.** It is not known whether the delegation or simply elapsed time made the difference; the sequence is recorded as it happened.
+
+Note that the delegated ownership alone did **not** make `sites.list` return the property: `seo auth check` kept reporting `[access]` with no visible properties. Adding the account in the Users list is what the API honours. So: do the Site Verification step to make Search Console recognise the account, then add it through the Users form.
+
+Site Verification step:
 
 1. Enable the **Site Verification API** in the Cloud project.
 2. Get a user access token (as the verified owner) with scope `https://www.googleapis.com/auth/siteverification`. Easiest: [OAuth Playground](https://developers.google.com/oauthplayground), enter the scope, authorize, exchange the code, copy the access token. (`gcloud auth application-default login --client-id-file=...` also works, but only with a **Desktop app** OAuth client; a Web client is rejected.)
@@ -35,7 +44,7 @@ The normal route is Search Console > Settings > Users and permissions > Add user
      -d '{"site":{"type":"INET_DOMAIN","identifier":"example.com"},"owners":["you@gmail.com","sa-name@project.iam.gserviceaccount.com"]}'
    ```
    The response should list both owners. Never paste placeholders literally (`<ID>`, `<YOUR_EMAIL>`): that returns an HTML 400 page.
-5. Owner is broader than the audit needs. Once things work you may lower it to Restricted in Search Console > Users and permissions, if the account appears there.
+5. Delegated owner is broader than the audit needs. After adding the account through the Users form (see above), you may remove the delegation or keep it; Restricted via the Users form is sufficient for the audit.
 
 ### 0.3 Verify
 ```bash
@@ -52,7 +61,7 @@ Then run the audit: `pnpm seo audit sizetune --type search` prints `Search Conso
 | Symptom | Meaning |
 | --- | --- |
 | "email not found" in the Add user form | Search Console UI cannot resolve the service account; use 0.2 |
-| API `403 User does not have sufficient permission for site` | Key is valid, account not yet on the property (or not propagated) |
+| API `403 User does not have sufficient permission for site` | Key is valid, account not on the property. A Site Verification delegation alone was not enough; add it in Users and permissions too |
 | `credentials ... revoked or expired` | You are on the OAuth path (no service-account key found) |
 | gcloud: `Only client IDs of type 'installed' are allowed` | Use a Desktop app OAuth client, or the OAuth Playground |
 
