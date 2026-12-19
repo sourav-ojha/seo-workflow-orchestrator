@@ -108,6 +108,17 @@ jobs:
             echo "::add-mask::${{ secrets.GOOGLE_CLIENT_SECRET }}"
           fi
 
+      # Fails in seconds with the reason (no token / API error / property not visible)
+      # instead of after the long crawl and performance steps.
+      - name: Verify Search Console access
+        env:
+          GSC_SERVICE_ACCOUNT_JSON: ${{ secrets.GSC_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: |
+          SITE_ID="${{ github.event.inputs.site || 'sizetune' }}"
+          pnpm run seo auth check "${SITE_ID}"
+
       - name: Run SEO audit workflow
         id: audit
         env:

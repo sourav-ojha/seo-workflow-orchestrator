@@ -23,6 +23,7 @@ import { runAuditWorkflow, type WorkflowReporter } from './workflow/runner.js';
 import { renderOpportunitiesCsvReport } from './reporting/consolidated-reports.js';
 import type { Opportunity } from './search/opportunities/types.js';
 import { FileOAuthCredentialStore } from './search/credentials/file-store.js';
+import { checkSearchAccess } from './search/credentials/access-check.js';
 import { createOAuthAuthorizationUrl, handleOAuthCallbackServer, getRevocationInstructions, exchangeAuthCode } from './search/credentials/oauth-flow.js';
 import { validatePropertyFormat, verifyPropertyAccess } from './search/credentials/property-validator.js';
 import { redactTokens } from './search/credentials/redact.js';
@@ -167,6 +168,26 @@ auth
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(redactTokens(`Authentication failed: ${message}`));
+      process.exitCode = 1;
+    }
+  });
+auth
+  .command('check <siteId>')
+  .description('Verify Search Console access (service account or OAuth) without running an audit')
+  .action(async (siteId: string) => {
+    try {
+      const site = await loadSiteConfig(siteId);
+      const property = site.integrations?.searchConsole?.property ?? `sc-domain:${new URL(site.site.domain).hostname}`;
+      const report = await checkSearchAccess(site.storage.path, site.site.id, property);
+      if (report.ok) {
+        console.log(`✔ ${report.message}`);
+      } else {
+        console.error(`✖ [${report.failedAt}] ${report.message}`);
+        process.exitCode = 1;
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(redactTokens(`Access check failed: ${message}`));
       process.exitCode = 1;
     }
   });

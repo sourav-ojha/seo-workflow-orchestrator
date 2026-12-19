@@ -6,20 +6,57 @@ This guide walks you through setting up Google Search Console authentication for
 
 ## 0. Recommended: Service Account (no consent screen, no expiry)
 
-OAuth refresh tokens issued by an app in **Testing** mode expire after 7 days, and moving the app to Production can pull you towards Google's verification process. A service account avoids all of that and is the right choice for CI.
+OAuth refresh tokens from an app in **Testing** mode expire after 7 days, and publishing the app invites Google's verification process. A service account has neither problem and suits CI. The steps below are the sequence that worked for `sizetune.com` (a Domain property, `sc-domain:sizetune.com`).
 
-1. In your Google Cloud project, enable the **Search Console API**.
-2. IAM & Admin > Service Accounts > create one, then Keys > Add key > JSON. Download the file.
-3. In Search Console, open the property > Settings > Users and permissions > Add user. Paste the service account's `client_email` and give it **Restricted** (read-only) access. A domain property (`sc-domain:...`) works too.
-4. Provide the key, in this order of precedence:
+### 0.1 Create the key
+1. In your Google Cloud project, enable the **Search Console API** (APIs & Services > Library).
+2. IAM & Admin > Service Accounts > create one, then Keys > Add key > JSON. Keep the file out of the repo.
+3. Provide the key, in this order of precedence:
    - `GSC_SERVICE_ACCOUNT_JSON`: the full JSON as an environment variable (GitHub: repository secret of the same name),
    - `GOOGLE_APPLICATION_CREDENTIALS`: path to the JSON file,
-   - `.seo-data/<site>/credentials/gsc-service-account.json` (keep it `chmod 600`; `.seo-data` is git-ignored).
-5. Run `pnpm seo audit <site> --type search`. The progress output prints `Search Console auth: service-account`.
+   - `.seo-data/<site>/credentials/gsc-service-account.json` (`chmod 600`; `.seo-data/` is git-ignored).
 
-If a service-account key is found it is used and the OAuth files and `GOOGLE_CLIENT_*` variables are ignored. `seo auth gsc` remains available as the OAuth fallback.
+If a key is found it is used and the OAuth files and `GOOGLE_CLIENT_*` variables are ignored.
 
-Note: organization policies (`iam.disableServiceAccountKeyCreation`) can block key creation in Google Workspace projects.
+### 0.2 Grant the account access to the property
+The normal route is Search Console > Settings > Users and permissions > Add user, pasting the service account's `client_email`. **For service accounts this form often fails with "email not found" / `UpdateUserPermissionError`** even though the account exists. (Check existence with `curl https://www.googleapis.com/robot/v1/metadata/x509/<client_email>`: 200 means it exists.) Do not keep retrying the form. Make the account an owner of the verified domain through the **Site Verification API** instead:
+
+1. Enable the **Site Verification API** in the Cloud project.
+2. Get a user access token (as the verified owner) with scope `https://www.googleapis.com/auth/siteverification`. Easiest: [OAuth Playground](https://developers.google.com/oauthplayground), enter the scope, authorize, exchange the code, copy the access token. (`gcloud auth application-default login --client-id-file=...` also works, but only with a **Desktop app** OAuth client; a Web client is rejected.)
+3. List your resources and note the `id` and current `owners`:
+   ```bash
+   TOKEN='<access token>'
+   curl -s -H "Authorization: Bearer $TOKEN" https://www.googleapis.com/siteVerification/v1/webResource
+   ```
+4. Update the resource with **all existing owners plus the service account**. The list is replaced, not appended. Use the `id` exactly as returned (already URL-encoded):
+   ```bash
+   curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     "https://www.googleapis.com/siteVerification/v1/webResource/dns%3A%2F%2Fexample.com" \
+     -d '{"site":{"type":"INET_DOMAIN","identifier":"example.com"},"owners":["you@gmail.com","sa-name@project.iam.gserviceaccount.com"]}'
+   ```
+   The response should list both owners. Never paste placeholders literally (`<ID>`, `<YOUR_EMAIL>`): that returns an HTML 400 page.
+5. Owner is broader than the audit needs. Once things work you may lower it to Restricted in Search Console > Users and permissions, if the account appears there.
+
+### 0.3 Verify
+```bash
+seo auth check sizetune
+```
+This uses one `sites.list` call and reports which stage fails:
+- `[auth]`: no key found, or Google rejected it (bad or revoked key).
+- `[list]`: the API call failed, for example the Search Console API is not enabled in the key's project.
+- `[access]`: the key works but the property is not visible yet. It prints the properties the account *can* see. Right after step 0.2 this can persist for a while (Search Console picks up Site Verification changes with a delay); re-run later.
+
+Then run the audit: `pnpm seo audit sizetune --type search` prints `Search Console auth: service-account`. CI runs `seo auth check` before the audit, so a bad credential fails in seconds.
+
+### Troubleshooting
+| Symptom | Meaning |
+| --- | --- |
+| "email not found" in the Add user form | Search Console UI cannot resolve the service account; use 0.2 |
+| API `403 User does not have sufficient permission for site` | Key is valid, account not yet on the property (or not propagated) |
+| `credentials ... revoked or expired` | You are on the OAuth path (no service-account key found) |
+| gcloud: `Only client IDs of type 'installed' are allowed` | Use a Desktop app OAuth client, or the OAuth Playground |
+
+Security: never paste browser cURL commands or key files into chats or tickets (they contain live session cookies / private keys). Rotate the key if it was exposed. Organization policies (`iam.disableServiceAccountKeyCreation`) can block key creation in Workspace projects.
 
 ## 1. Architecture & Security Overview
 
